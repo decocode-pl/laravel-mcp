@@ -116,7 +116,20 @@ return [
         // Keyed by EXACT column name (NOT a pattern): `'email' => 'email'` softens
         // only a column literally named `email`; `customer_email` still matches
         // `*email*` and is fully redacted. List each concrete column you want softened.
-        'partial' => [],     // e.g. 'email' => 'email', 'card_number' => 'last4'
+        //
+        // Maskers: 'email' (j***@domain) | 'last4' (****1234, DIGITS only — useless on
+        // a hex/alphanumeric code, which it would strip to whatever digits it happens to
+        // contain) | 'fingerprint' ([fp:9a3c1f2b7d04], a keyed HMAC of the value).
+        //
+        // 'fingerprint' answers "are these two rows the same value?" without revealing
+        // it — two vouchers sharing a code, a repeated external reference, a duplicated
+        // invoice number all show an EQUAL fingerprint. The key is derived from APP_KEY,
+        // so nobody can confirm a candidate value offline and nothing correlates across
+        // deployments (no APP_KEY → falls back to the full placeholder). It reveals the
+        // column's equivalence classes, which is the point for an identifier and a
+        // linkage leak for personal data — use it on codes/references, not on `email`
+        // or `date_of_birth`.
+        'partial' => [],     // e.g. 'email' => 'email', 'voucher_code' => 'fingerprint'
         'placeholder' => '[masked]',
 
         // Table-qualified masking (0.3.0): the same column name can be PII in one
@@ -145,6 +158,51 @@ return [
         // flag anything you accidentally leave un-masked.
         'table_allowlist' => [
             // 'orders' => ['address_id'],
+        ],
+
+        // filterable (0.3.4) — columns that stay FULLY MASKED in output but may be
+        // referenced in a `count_rows` predicate. Masking hides a value; this decides
+        // whether the caller may ASK about a value it already has from elsewhere (a
+        // voucher code quoted in a customer ticket, an order reference from an e-mail).
+        // Without it the only way to make a column filterable is to un-mask it, i.e. to
+        // start printing credentials into transcripts — the wrong trade.
+        //
+        // Allowed shapes ONLY: `col = 'value'`, `col IN ('a','b')`, `col IS [NOT] NULL`
+        // (MaskedPredicateGuard), value QUOTED, at most 50 values per call. LIKE/REGEXP,
+        // ranges, arithmetic/bitwise operators, casts, functions and comparisons to
+        // another column are refused — those turn a masked value into something
+        // SEARCHABLE rather than confirmable. A bare number is refused too: MySQL would
+        // compare a string column numerically and match on its leading digits.
+        //
+        // WHEN IT IS SAFE — measure, do not eyeball. The cap of 50 values per call is
+        // NOT a cap on how many values a caller may test: with the shipped throttle of
+        // 60 requests/minute that is 3 000 per minute, ~4.3 MILLION per day. So the
+        // domain has to be too large to walk:
+        //   SAFE      ≳2^40 — a 10+ character hex/base32 code, a UUID, a hash.
+        //   NOT SAFE  ≤10^8 or sequential — an 8-digit reference falls in ~23 days, a
+        //             6-digit code in ~4 HOURS, and a sequential id needs no guessing.
+        //   NEVER     low-entropy personal data: `email` (guessable from a list →
+        //             membership oracle in ONE call), `date_of_birth` (~29k values),
+        //             `postcode` (~30k), `phone`. There the count alone answers "is this
+        //             person in your database", which is exactly what masking was for.
+        // Order numbers, invoice numbers and external references are usually sequential
+        // or short — do NOT list them here on the assumption that they are "references".
+        // (They are fine for `partial => fingerprint` above: that involves no predicate.)
+        // Note the throttle is a MANUAL step in routes/ai.php, not enforced by this
+        // package — without it the numbers above are unbounded.
+        //
+        // The compared value is sent to MySQL as a literal in the statement text, so it
+        // can also land in general_log / slow_query_log / performance_schema and in any
+        // APM that records SQL (Sentry, Telescope). Before enabling this, confirm those
+        // sinks are off or scrubbed for this connection.
+        //
+        // Same shape as the maps above (table-pattern => column-patterns), EXCEPT that a
+        // wildcard TABLE key is dropped rather than honoured — it would make a column
+        // filterable in every table, including ones you have not reviewed, and
+        // filterability is a judgement about one column in one table. Name the table
+        // outright; column-side globs are fine. `mcp:masking:audit` reports ignored keys.
+        'filterable' => [
+            // 'gift_card_items' => ['voucher_code'],   // 10-char hex; equality only
         ],
 
         // PR-001: recursively mask PII nested inside JSON/serialized columns

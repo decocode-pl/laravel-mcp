@@ -6,6 +6,7 @@ use Decocode\LaravelMcp\Audit\AuditLogger;
 use Decocode\LaravelMcp\Capabilities\Capability;
 use Decocode\LaravelMcp\Capabilities\CapabilityResolver;
 use Decocode\LaravelMcp\Models\McpServiceAccount;
+use Decocode\LaravelMcp\Security\MaskedPredicateGuard;
 use Decocode\LaravelMcp\Tools\CountRowsTool;
 use Decocode\LaravelMcp\Tools\OrderInspectTool;
 use Decocode\LaravelMcp\Tools\ReadQueryTool;
@@ -481,6 +482,251 @@ it('count_rows refuses injected GROUP BY / ORDER BY in the WHERE fragment', func
     'order by masked' => ['1=1 ORDER BY password'],
     'having'          => ['1=1 HAVING count(*) > 5'],
 ]);
+
+// ---- filterable masked columns in count_rows (0.3.4) ---------------------
+
+/**
+ * A voucher table shaped like the real one: the code is a credential (masked), and
+ * the operator holds a copy of it from the customer's ticket.
+ */
+function voucherTable(): void
+{
+    Schema::connection('mcp_ro')->create('gift_card_items', function ($table): void {
+        $table->integer('id');
+        $table->integer('order_id');
+        $table->string('voucher_code');
+    });
+    DB::connection('mcp_ro')->table('gift_card_items')->insert([
+        ['id' => 1, 'order_id' => 10, 'voucher_code' => 'a1b2c3d4e5'],
+        ['id' => 2, 'order_id' => 10, 'voucher_code' => 'a1b2c3d4e5'],   // the duplicate
+        ['id' => 3, 'order_id' => 11, 'voucher_code' => 'ffffffffff'],
+    ]);
+
+    config()->set('mcp.masking.table_patterns', ['gift_card_items' => ['voucher_code']]);
+    config()->set('mcp.masking.filterable', ['gift_card_items' => ['voucher_code']]);
+}
+
+it('count_rows answers a duplicate-code question on a filterable masked column', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // The whole point of the 0.3.4 split: the code is a value the operator ALREADY has
+    // from the customer, so asking "how many rows carry it" reveals nothing new — while
+    // the value itself stays masked everywhere it would be displayed.
+    $response = callTool(app(CountRowsTool::class), [
+        'table' => 'gift_card_items',
+        'where' => "voucher_code = 'a1b2c3d4e5'",
+    ]);
+
+    expect($response->isError())->toBeFalse();
+    expect(json_decode((string) $response->content(), true)['count'])->toBe(2);
+});
+
+it('count_rows records which masked columns a predicate touched', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    callTool(app(CountRowsTool::class), [
+        'table' => 'gift_card_items',
+        'where' => "voucher_code = 'a1b2c3d4e5'",
+    ]);
+
+    // A credential-shaped column trades a refusal for an audit trail, so the trail has
+    // to name the column as its own field — greppable without parsing SQL.
+    $entry = DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first();
+    $params = json_decode((string) $entry->parameters, true);
+
+    expect($params['masked_predicate'])->toBe(['voucher_code']);
+
+    // The VALUE is stripped before the trail is written — a filterable column is
+    // credential-shaped, and the audit table is persistent, so keeping the plaintext
+    // would make the trail itself another place the secret lives. What survives is who
+    // asked about WHICH column and when.
+    expect($params['where'])->not->toContain('a1b2c3d4e5');
+    expect($params['where'])->toContain('[redacted]');
+    expect($params['where'])->toContain('voucher_code');
+
+    // …and an ordinary count carries no such field.
+    callTool(app(CountRowsTool::class), ['table' => 'gift_card_items', 'where' => 'order_id = 10']);
+    $plain = json_decode(
+        (string) DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first()->parameters,
+        true
+    );
+
+    expect($plain)->not->toHaveKey('masked_predicate');
+});
+
+it('count_rows still refuses a searchable shape on a filterable masked column', function (string $where) {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    $response = callTool(app(CountRowsTool::class), ['table' => 'gift_card_items', 'where' => $where]);
+
+    expect($response->isError())->toBeTrue();
+})->with([
+    // Filterability grants EQUALITY, not search: each of these recovers the value
+    // without knowing it, which is what masking exists to prevent.
+    'like prefix' => ["voucher_code LIKE '60%'"],
+    'range' => ["voucher_code > '6'"],
+    'function wrapper' => ['LENGTH(voucher_code) = 10'],
+    'column comparison' => ['voucher_code = order_id'],
+]);
+
+it('count_rows refuses a bare number against a filterable masked column', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // MySQL would compare a string column numerically here, matching on the value's
+    // leading digits — a prefix oracle. Only quoted literals are accepted.
+    $response = callTool(app(CountRowsTool::class), [
+        'table' => 'gift_card_items',
+        'where' => 'voucher_code = 6069',
+    ]);
+
+    expect($response->isError())->toBeTrue();
+});
+
+it('count_rows refuses an operator binding to a vetted equality (bisection)', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // `'379' = voucher_code >> 4` is an equality by shape, but MySQL binds `>>` tighter,
+    // so it compares against a shifted value — a bisection. Must be refused at the tool.
+    $response = callTool(app(CountRowsTool::class), [
+        'table' => 'gift_card_items',
+        'where' => "'379' = voucher_code >> 4",
+    ]);
+
+    expect($response->isError())->toBeTrue();
+});
+
+it('count_rows caps how many values one call may test against a masked column', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    $items = implode(',', array_fill(0, MaskedPredicateGuard::MAX_VALUES + 1, "'x'"));
+
+    $response = callTool(app(CountRowsTool::class), [
+        'table' => 'gift_card_items',
+        'where' => "voucher_code IN ({$items})",
+    ]);
+
+    expect($response->isError())->toBeTrue();
+    expect((string) $response->content())->toContain('at most 50 values');
+});
+
+it('count_rows refuses a masked column the project did not mark filterable', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // Same table, but `email` is masked by the global patterns and NOT listed as
+    // filterable — the relaxation is per column, never a blanket one.
+    $response = callTool(app(CountRowsTool::class), [
+        'table' => 'customers',
+        'where' => "email = 'jan@decocode.pl'",
+    ]);
+
+    expect($response->isError())->toBeTrue();
+    expect((string) $response->content())->toContain('email');
+});
+
+it('count_rows grants filterability only in the listed table', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // The column is MASKED in both tables but filterable in gift_card_items only, so the
+    // refusal below is about filterability alone (a glob table key would have leaked it).
+    Schema::connection('mcp_ro')->create('invoices', function ($table): void {
+        $table->integer('id');
+        $table->string('voucher_code');
+    });
+    config()->set('mcp.masking.table_patterns', [
+        'gift_card_items' => ['voucher_code'],
+        'invoices' => ['voucher_code'],
+    ]);
+
+    $response = callTool(app(CountRowsTool::class), [
+        'table' => 'invoices',
+        'where' => "voucher_code = 'a1b2c3d4e5'",
+    ]);
+
+    expect($response->isError())->toBeTrue();
+});
+
+it('count_rows keeps refusing masked predicates when nothing is marked filterable', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+    // The shipped default: `filterable` empty → 0.3.3 behaviour, unchanged. An upgrade
+    // must not widen anything until a project opts a column in.
+    config()->set('mcp.masking.filterable', []);
+
+    $response = callTool(app(CountRowsTool::class), [
+        'table' => 'gift_card_items',
+        'where' => "voucher_code = 'a1b2c3d4e5'",
+    ]);
+
+    expect($response->isError())->toBeTrue();
+});
+
+it('read_query is untouched by filterability — its oracle guard still refuses the column', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // Deliberate scope line for 0.3.4: only count_rows (whose predicate is a pure
+    // boolean WHERE) takes the relaxation. read_query's tail mixes WHERE with
+    // ORDER BY / GROUP BY in one scan, so relaxing it needs the tail split apart first
+    // — a separate change with its own adversarial re-audit.
+    $response = callTool(app(ReadQueryTool::class), [
+        'sql' => "SELECT id, order_id FROM gift_card_items WHERE voucher_code = 'a1b2c3d4e5'",
+    ]);
+
+    expect($response->isError())->toBeTrue();
+    expect((string) $response->content())->toContain('voucher_code');
+});
+
+it('read_query fingerprints a masked code so duplicates are visible without the value', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+    config()->set('app.key', 'base64:'.base64_encode(str_repeat('a', 32)));
+    config()->set('mcp.masking.partial', ['voucher_code' => 'fingerprint']);
+
+    $response = callTool(app(ReadQueryTool::class), [
+        'sql' => 'SELECT id, order_id, voucher_code FROM gift_card_items WHERE order_id = 10',
+    ]);
+    $rows = json_decode((string) $response->content(), true)['rows'];
+
+    // Two rows of one order carrying an equal fingerprint = the duplicate is confirmed,
+    // with no predicate relaxation and no code in the transcript.
+    expect($response->isError())->toBeFalse();
+    expect($rows[0]['voucher_code'])->toMatch('/^\[fp:[0-9a-f]{12}\]$/');
+    expect($rows[0]['voucher_code'])->toBe($rows[1]['voucher_code']);
+    expect((string) $response->content())->not->toContain('a1b2c3d4e5');
+});
+
+it('schema.describe reports which masked columns may be filtered on', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    $response = callTool(app(SchemaDescribeTool::class), ['table' => 'gift_card_items']);
+    $columns = collect(json_decode((string) $response->content(), true)['columns'])->keyBy('name');
+
+    // Masked but usable in a predicate — without this flag the capability would be
+    // undiscoverable and the caller would have to provoke a rejection to find it.
+    expect($columns['voucher_code']['masked'])->toBeTrue();
+    expect($columns['voucher_code']['filterable'])->toBeTrue();
+    // An ordinary column is filterable because it is not masked at all.
+    expect($columns['order_id']['filterable'])->toBeTrue();
+});
+
+it('schema.describe marks a masked column that is not filterable', function () {
+    test()->actingAs(readAccount(), 'mcp');
+
+    $response = callTool(app(SchemaDescribeTool::class), ['table' => 'customers']);
+    $columns = collect(json_decode((string) $response->content(), true)['columns'])->keyBy('name');
+
+    expect($columns['email']['masked'])->toBeTrue();
+    expect($columns['email']['filterable'])->toBeFalse();
+});
 
 it('schema.describe flags masked columns and never returns values', function () {
     test()->actingAs(readAccount(), 'mcp');

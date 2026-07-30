@@ -90,7 +90,7 @@ class ReadQueryTool extends AbstractDiagnosticTool
         $this->assertNoOracle($safeSql, $table);
 
         $connection = (string) config('mcp.read.connection', 'mcp_ro');
-        $this->applyReadTimeout($connection);
+        $this->prepareReadSession($connection);
 
         $rows = DB::connection($connection)->select($safeSql);
 

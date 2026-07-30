@@ -40,8 +40,11 @@ class JsonScrubber
             return $this->scrubJson($value);
         }
 
-        // PHP-serialized array (`a:N:{…}`) or object (`O:N:"Class":…`).
-        if (preg_match('/^(a|O):\d+:/', $trimmed) === 1) {
+        // PHP-serialized array (`a:N:{…}`) or object (`O:N:"Class":…`). Through Pcre: a
+        // bare `=== 1` means an engine failure leaves the payload UNRECOGNISED, and an
+        // unrecognised payload is returned un-scrubbed — the value this class exists to
+        // strip, handed back whole.
+        if (Pcre::matches('/^(a|O):\d+:/', $trimmed)) {
             return $this->scrubSerialized($value);
         }
 

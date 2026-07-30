@@ -23,6 +23,9 @@ final class PatternMatcher
 
         $regex = '/^'.str_replace('\*', '.*', preg_quote($pattern, '/')).'$/';
 
-        return preg_match($regex, $value) === 1;
+        // Through Pcre because a bare `=== 1` answers "does this column match a masking
+        // pattern" with NO whenever the engine fails — i.e. "not masked", the permissive
+        // direction, from the single predicate the whole masking policy is built on.
+        return Pcre::matches($regex, $value);
     }
 }

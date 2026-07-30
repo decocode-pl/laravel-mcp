@@ -62,7 +62,14 @@ final class PiiHeuristic
     public static function looksLikePii(string $column): bool
     {
         // Split camelCase before lowercasing so `oldValue` tokenises to old, value.
-        $normalized = strtolower((string) preg_replace('/(?<=[a-z0-9])(?=[A-Z])/', '_', $column));
+        //
+        // Falls back to the ORIGINAL name rather than casting a failed match to `''`:
+        // an empty subject matches no needle, so the column would be reported as
+        // PII-free — the answer that hides work. Unlike the scanners in QueryGuard this
+        // one cannot refuse (it feeds an advisory report, and throwing would abort the
+        // audit that is trying to find gaps), so the safe direction is "keep looking at
+        // something" rather than "look at nothing".
+        $normalized = strtolower(preg_replace('/(?<=[a-z0-9])(?=[A-Z])/', '_', $column) ?? $column);
 
         foreach (self::BROAD as $needle) {
             if (str_contains($normalized, $needle)) {
@@ -70,7 +77,9 @@ final class PiiHeuristic
             }
         }
 
-        foreach (array_filter((array) preg_split('/[^a-z0-9]+/', $normalized)) as $token) {
+        // `?: [$normalized]` for the same reason as the fallback above: a failed split
+        // would tokenise to nothing and report the column as clean.
+        foreach (array_filter(preg_split('/[^a-z0-9]+/', $normalized) ?: [$normalized]) as $token) {
             if (in_array($token, self::SHORT, true)) {
                 return true;
             }

@@ -1,0 +1,631 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Decocode\LaravelMcp\Security;
+
+/**
+ * Vets HOW a `filterable` masked column is referenced in a predicate (0.3.4).
+ *
+ * `masking.filterable` says a column may be asked about; this guard says it may
+ * only be asked ONE way — full-value equality against a literal the caller already
+ * holds. That distinction is the whole safety argument. Equality on a high-entropy
+ * value is a coin-flip the caller cannot iterate (a 10-char hex code is 2^40); what
+ * we refuse is everything that makes a masked value *searchable*:
+ *   - `LIKE 'ab%'` / `REGEXP` / `MATCH … AGAINST` — prefix oracle, recovers the
+ *     value character by character in a few dozen calls;
+ *   - `>` / `<` / `BETWEEN` — binary search over the value space;
+ *   - arithmetic and bitwise operators — `379 = code >> 4` bisects the value while
+ *     *looking* like an equality;
+ *   - comparison against another COLUMN — leaks a relation we never authorised;
+ *   - any function or cast wrapping the column (`LENGTH(x)`, `BINARY x`).
+ *
+ * TWO INDEPENDENT CHECKS, both required. Verifying a term in isolation is NOT
+ * enough — that was the flaw an audit of the first cut found, in two shapes:
+ *   1. `379 = code >> 4` — the equality is real, but MySQL binds `>>` tighter, so
+ *      the term actually compares against a SHIFTED value. Bisection in ~21 calls.
+ *   2. `code = 'known' = other_code` — two individually-legal terms chained, so the
+ *      first one's boolean RESULT becomes an operand of the second.
+ * Both slipped because the term matched a vouched-for shape while its NEIGHBOURS
+ * changed what it meant. So:
+ *   (a) ERASURE — every vouched-for term is replaced by a sentinel, and if the
+ *       column's name still appears anywhere afterwards, the reference sat in a
+ *       context we do not vouch for. An operator nobody anticipated fails CLOSED:
+ *       it is caught by its RESIDUE, not by being enumerated here.
+ *   (b) BOOLEAN CONTEXT — each sentinel must be delimited by `AND`/`OR`/`XOR`/`NOT`,
+ *       a parenthesis, or the fragment's edge. Anything else abutting the term
+ *       (an operator, a literal, another term) means the predicate was composed in
+ *       a way that changes what we verified.
+ *
+ * INPUT CONTRACT: none — assertPredicate() collapses string literals itself, so a
+ * caller cannot forget to (an earlier cut left that to the tool, in a comment, with
+ * the same regex living in three places). Double-quoted literals are deliberately
+ * NOT collapsed and never accepted as values: under `sql_mode=ANSI_QUOTES` MySQL
+ * reads `"x"` as an IDENTIFIER, so treating it as a literal would let a column
+ * comparison pass as equality.
+ *
+ * BACK-TICKS ARE NEUTRALISED, NOT PARSED: normalizeForShapes() turns every back-tick into
+ * a space without checking that they pair up, so the CONTENT of a quoted identifier is
+ * read as SQL structure. `` `voucher_code = 'a'` `` — one identifier to MySQL — is read
+ * here as a vouched-for equality. That is safe today only because MySQL then fails the
+ * statement with "unknown column" before anything is audited or returned, i.e. the safety
+ * rests on the SERVER rejecting it, not on this guard. Worth closing before `read_query`
+ * reuses this path.
+ *
+ * KNOWN ENVIRONMENTAL PREMISE: literal collapsing assumes backslash escaping. Under
+ * the non-default `sql_mode=NO_BACKSLASH_ESCAPES` a crafted literal can re-pair the
+ * quotes the scanner sees and hide a column reference from it entirely — in which
+ * case no shape is checked at all. That residuum predates this guard and applies
+ * equally to the blanket refusal it relaxes (see PLAN §15 poz. 19); the
+ * quote-agnostic stripper that closes it is a separate change.
+ */
+class MaskedPredicateGuard
+{
+    /**
+     * A literal the caller may compare a masked column against: a collapsed
+     * single-quoted string, and nothing else.
+     *
+     * Bare numbers are deliberately absent. On a string column MySQL compares
+     * against a number by coercing BOTH sides to double, and a non-numeric string
+     * coerces to its leading digits — so `code = 6069` is TRUE for every value
+     * starting `6069`, i.e. a prefix oracle wearing an equality's clothes, and
+     * `code = 0` matches every value that starts with a non-digit. Nothing is lost
+     * by requiring quotes: `col = '12345'` compares exactly on a numeric column too,
+     * because there MySQL converts the LITERAL to the column's type.
+     */
+    private const LITERAL = "''";
+
+    /**
+     * The same literal, un-collapsed — for reading the ACTUAL values out of a raw
+     * fragment (redactMaskedLiterals). Kept beside LITERAL, and both fed through the
+     * one shape builder, so the verification and redaction paths cannot drift apart.
+     */
+    private const RAW_LITERAL = "'(?:[^'\\\\]|\\\\.)*'";
+
+    /**
+     * Marker left where a vouched-for term was erased. A control byte, so it cannot
+     * occur in the SQL identifiers/keywords the context check reads around it — and
+     * unlike the `1=1` this once used, it can never itself satisfy a shape (those
+     * digits made `code = 'x' = other` pass, because `1` was a valid operand).
+     *
+     * Both this and PLACEHOLDER are only trustworthy because assertPredicate() refuses
+     * C0 control characters in the input outright: a marker the caller can forge is not
+     * a marker. See the rejection there for what a planted one would buy.
+     */
+    private const ERASED = "\x1f";
+
+    /** Wraps a literal's index while redaction works on a template. Same reasoning as ERASED. */
+    private const PLACEHOLDER = "\x1e";
+
+    /**
+     * Boolean connectors that may delimit a vetted term. `&&` / `||` are absent on
+     * purpose: `||` is string concatenation under `sql_mode=PIPES_AS_CONCAT`, so its
+     * meaning is environment-dependent — spell connectors out.
+     */
+    private const CONNECTORS = 'and|or|xor';
+
+    /**
+     * Cap on how many distinct values one call may test against masked columns
+     * (`IN` items and equality terms counted together — an `OR` chain is just an
+     * `IN` spelled out, so capping only one of them would be theatre).
+     *
+     * Its job is to blunt GROUP TESTING: with an unbounded `IN`, a caller bisects a
+     * candidate set and finds a value from a domain of N in log2(N) calls — 15 calls
+     * for a date of birth. Capped at K, locating it costs ~N/K calls instead, which
+     * for any domain worth protecting is a visible burst in the audit trail rather
+     * than a handful of innocuous-looking calls. Entropy is still the primary
+     * defence; this only limits the damage of a column made filterable in error.
+     */
+    public const MAX_VALUES = 50;
+
+    /**
+     * Cap on the raw predicate's length in bytes.
+     *
+     * Not a performance limit — a safety one. The scanners here are regexes, and a
+     * subject large enough to exhaust the PCRE JIT stack turns a scan into a non-answer;
+     * before Pcre made that fail closed, ~16 KB of backslashes inside one closed literal
+     * disabled the entire policy. MAX_VALUES bounds how many values a call may test,
+     * which bounds any legitimate `IN` list, so 4 KB is far above anything an honest
+     * diagnostic filter needs and far below where the engine gets into trouble.
+     */
+    public const MAX_LENGTH = 4096;
+
+    public function __construct(
+        private ColumnMasker $masker,
+        private QueryGuard $queryGuard,
+    ) {}
+
+    /**
+     * THE entry point. Runs the full masked-column predicate policy in the one order
+     * that is correct, so a caller cannot assemble the steps wrongly:
+     *   1. collapse string literals (so no value can masquerade as an operator);
+     *   2. refuse a predicate that is not a plain boolean expression — a set operation,
+     *      an injected GROUP BY / ORDER BY / HAVING, or ANY subquery. Each is its own
+     *      oracle (a subquery reaches another table, where masking resolves under the
+     *      WRONG table), and all three live here rather than at the call site: a
+     *      predicate this class vouches for has to be a predicate, not a smuggled clause,
+     *      and `read_query` will reuse this method without inheriting a checklist;
+     *   3. refuse any masked column the project did NOT mark filterable — the
+     *      blanket rule that has applied since 0.3.3;
+     *   4. for the filterable ones, require a vouched-for shape AND boolean context.
+     *
+     * Returns the filterable masked columns actually used (lower-cased, distinct) so
+     * the caller can record them in the audit trail — with a credential-shaped
+     * column, knowing WHO asked about it and WHEN is worth more than the refusal we
+     * just declined to make.
+     *
+     * @return list<string>
+     *
+     * @throws QueryGuardException
+     */
+    public function assertPredicate(string $rawFragment, ?string $table): array
+    {
+        // Length is capped before any pattern touches the text. Every scanner below is a
+        // regex, and a regex is a resource: a long enough subject makes the engine give up
+        // rather than answer, and an engine that gave up used to read as "nothing matched"
+        // (see Pcre). Two independent defences are cheaper than trusting either one, and
+        // this is the one that cannot itself fail — a diagnostic filter is never this long.
+        if (strlen($rawFragment) > self::MAX_LENGTH) {
+            throw new QueryGuardException(
+                'The condition is longer than '.self::MAX_LENGTH.' bytes and was refused. '
+                .'Filter on fewer values, or split the query.'
+            );
+        }
+
+        // Control characters are refused as a CLASS, before anything else looks at the
+        // text. Two of them are load-bearing internally — the erasure sentinel and the
+        // redaction placeholder — and a caller who can smuggle either one forges a
+        // marker this class treats as its own: a planted placeholder makes the audit
+        // redactor substitute the very literal it just removed, putting the masked value
+        // back into `mcp_audit_log`, and an out-of-range index makes the recorded
+        // predicate differ from the one that ran. Refusing only those two bytes would
+        // repeat the mistake this guard was built to avoid (enumerating instances
+        // instead of closing the class), and the next sentinel would reopen it. A SQL
+        // predicate has no legitimate use for C0 controls anyway; tab/newline/CR stay
+        // allowed because they are ordinary whitespace.
+        self::assertNoControlCharacters($rawFragment);
+
+        $fragment = self::collapseSingleQuotedLiterals($rawFragment);
+
+        // A non-empty predicate that collapses to nothing is, by definition, a state in
+        // which this guard checked nothing: every scan below reads $fragment, and all of
+        // them pass trivially on an empty subject. Collapsing now fails closed on its own
+        // (Pcre), so this is a second, independent net under the same hole — if some future
+        // transformation loses the text another way, the policy still refuses instead of
+        // waving the predicate through. Cheap, and it needs no knowledge of how it broke.
+        if (trim($rawFragment) !== '' && trim($fragment) === '') {
+            throw new QueryGuardException(
+                'The condition could not be analysed and was refused.'
+            );
+        }
+
+        if (trim($fragment) !== '') {
+            if (Pcre::matches('/\b(union|intersect|except|group\s+by|order\s+by|having)\b/i', $fragment)) {
+                throw new QueryGuardException(
+                    'The condition may only be a boolean expression (no set operations, GROUP BY, '
+                    .'ORDER BY or HAVING).'
+                );
+            }
+
+            // A subquery reaches ANOTHER table, but masking here resolves under the table
+            // this predicate belongs to — so a column masked per-table over there
+            // (`customers.name` inside a predicate over `orders`) would slip the checks
+            // below and the result becomes an oracle for it.
+            $this->queryGuard->assertNoSubquery("SELECT 1 WHERE {$rawFragment}");
+        }
+
+        if (($refused = $this->masker->firstMaskedIdentifier($fragment, $table, allowFilterable: true)) !== null) {
+            throw new QueryGuardException("The condition may not reference the masked column [{$refused}].");
+        }
+
+        return $this->assertSafeShapes($fragment, $table);
+    }
+
+    /**
+     * Collapse single-quoted string literals to an empty literal, so the scanners read
+     * operators and identifiers only. Idempotent.
+     *
+     * NOT a sanitizer, despite being public: it leaves double-quoted text, back-ticks and
+     * comments untouched, and its notion of where a literal ends assumes backslash
+     * escaping (see the class docblock). It exists so every scan that must agree with
+     * THIS guard about where a literal starts reads the same rule. `QueryGuard` keeps its
+     * own, stricter stripper for `read_query` — that one also blanks double-quoted text,
+     * which is right there and wrong here, so the two are deliberately not shared.
+     *
+     * Fails CLOSED: an engine failure here used to cast to `''` and silently disable every
+     * check downstream (see Pcre). `QueryGuard`'s stripper already fell back to the
+     * untouched SQL for the same reason — same pair of functions, opposite semantics,
+     * which is exactly the drift this now removes.
+     *
+     * @throws QueryGuardException if the pattern could not be applied
+     */
+    public static function collapseSingleQuotedLiterals(string $sql): string
+    {
+        return Pcre::replace("/'(?:[^'\\\\]|\\\\.)*'/", "''", $sql);
+    }
+
+    /**
+     * Refuse C0 control characters (tab/newline/CR excepted — ordinary whitespace).
+     *
+     * Called at the top of assertPredicate() AND at the top of redactMaskedLiterals(),
+     * which is public and can be reached with its own string. The requirement used to be
+     * stated in a comment on the ERASED constant ("only trustworthy because assertPredicate
+     * refuses C0") and enforced in one of the two places — a contract living between
+     * methods rather than in them, which is the exact shape of the defect an earlier round
+     * removed from CountRowsTool by giving this class a single entry point. `read_query`
+     * is expected to reuse this path without inheriting a checklist.
+     *
+     * Note MAX_LENGTH is enforced by assertPredicate(), NOT here: redactMaskedLiterals()
+     * takes its own string and is bounded only by whoever calls it. Pcre still fails
+     * closed on a subject the engine cannot handle, so the outcome is a refusal either
+     * way — but the bound is the caller's, and saying otherwise would be the kind of
+     * docblock this class keeps getting bitten by.
+     *
+     * @throws QueryGuardException
+     */
+    private static function assertNoControlCharacters(string $fragment): void
+    {
+        if (Pcre::matches('/[\x00-\x08\x0b\x0c\x0e-\x1f]/', $fragment)) {
+            throw new QueryGuardException(
+                'The condition contains a control character and was refused.'
+            );
+        }
+    }
+
+    /**
+     * The ONE reading of a predicate's text that shape matching is done against, used by
+     * BOTH the verification and the redaction path.
+     *
+     * It is length-PRESERVING on purpose: every transformation maps one byte to one byte,
+     * so an offset in the normalised text is the same offset in the text it came from.
+     * That is what lets redaction locate a vetted term here and cut it out of the original,
+     * instead of matching the original a second time with its own idea of the rules.
+     *
+     * The two readings drifting apart is a defect this class has now produced twice. The
+     * first time, verification read back-ticks as spaces while redaction read them raw, so
+     * `` `code` = 'secret' `` verified but was written to the audit log in the clear. The
+     * fix split the PATTERN into one builder but left the two INPUTS different — and the
+     * same hole reopened one character narrower: `` `code`IN('secret') ``, where the space
+     * the verification path sees (from the back-tick) is what satisfies `\s+in`, while the
+     * redaction path sees the back-tick consumed and no separator at all. Normalising once,
+     * here, is the only version of this that does not have a next spelling.
+     */
+    private static function normalizeForShapes(string $fragment): string
+    {
+        // Back-ticks become spaces (a quoted identifier reads as the bare one the shapes
+        // expect, the same neutralisation QueryGuard::filterClauses does), and every
+        // whitespace byte becomes a plain space so a newline between tokens cannot hide an
+        // operator. `\s` not `\s+` — collapsing runs would change the length.
+        return strtolower(Pcre::replace('/\s/', ' ', str_replace('`', ' ', $fragment)));
+    }
+
+    /**
+     * @return list<string>
+     *
+     * @throws QueryGuardException
+     */
+    private function assertSafeShapes(string $fragment, ?string $table): array
+    {
+        $columns = array_values(array_unique(array_map(
+            'strtolower',
+            array_filter(
+                $this->masker->maskedIdentifiers($fragment, $table),
+                fn (string $column): bool => $this->masker->isFilterable($column, $table)
+            )
+        )));
+
+        if ($columns === []) {
+            return [];
+        }
+
+        // A comment can sit between a column and its operator (`code/**/LIKE''`), so
+        // reasoning about shapes would first have to reason about comment stripping.
+        // Refuse the marker instead: the diagnostic case never needs it, and the
+        // assembled statement is separately comment-checked by QueryGuard.
+        if (Pcre::matches('/\/\*|--|#/', $fragment)) {
+            throw new QueryGuardException(
+                'A condition on the masked column ['.$columns[0].'] may not contain SQL comments.'
+            );
+        }
+
+        // Scratch copy for shape matching only — never executed. Same normalisation the
+        // redaction path uses, from the same method, so the two cannot read the text
+        // differently.
+        $scratch = self::normalizeForShapes($fragment);
+
+        $values = 0;
+
+        foreach ($columns as $column) {
+            $scratch = $this->eraseSafeTerms($scratch, $column, $values);
+        }
+
+        foreach ($columns as $column) {
+            if (Pcre::matches('/\b'.preg_quote($column, '/').'\b/', $scratch)) {
+                throw new QueryGuardException(
+                    "The masked column [{$column}] may only be compared for equality against a "
+                    ."literal value you already hold — `{$column} = 'value'`, `{$column} IN ('a','b')` "
+                    ."or `{$column} IS [NOT] NULL`. Ranges, LIKE/REGEXP, arithmetic, casts like "
+                    .'BINARY, functions and comparisons to another column are refused (they would '
+                    .'let the value be searched for rather than confirmed). Quote the value — a '
+                    .'bare number would compare numerically and match on a prefix.'
+                );
+            }
+        }
+
+        $this->assertBooleanContext($scratch, $columns);
+
+        if ($values > self::MAX_VALUES) {
+            throw new QueryGuardException(
+                'A single call may test at most '.self::MAX_VALUES.' values against masked columns '
+                ."(got {$values}). Split the query."
+            );
+        }
+
+        return $columns;
+    }
+
+    /**
+     * Require every erased term to sit in boolean context. This is the check that makes
+     * term-level verification trustworthy: a vouched-for equality still means what we
+     * verified ONLY if nothing binds to the masked value alongside it. An operator on
+     * either side (`… >> 4`, `379 = …`), an adjacent literal (`= 'a' 'b' =` — MySQL
+     * concatenates them), or another term abutting this one all change the comparison
+     * MySQL performs, so each is refused even though the term itself matched.
+     *
+     * A PARENTHESIS is an allowed delimiter, and deliberately so — not an exception to
+     * the rule but a consequence of it. `(code = 'a') >> 4` is accepted because the
+     * parenthesis forces MySQL to evaluate the comparison FIRST: whatever wraps it then
+     * operates on the resulting boolean, never on the masked value, so it learns the same
+     * single bit the bare equality already discloses. The invariant is therefore "nothing
+     * binds to the masked VALUE", not "nothing appears nearby".
+     *
+     * @param  list<string>  $columns  named in the error, since which one offends is not
+     *                                 recoverable once its term has been erased
+     */
+    private function assertBooleanContext(string $scratch, array $columns): void
+    {
+        $offset = 0;
+
+        while (($position = strpos($scratch, self::ERASED, $offset)) !== false) {
+            $left = substr($scratch, 0, $position);
+            $right = substr($scratch, $position + strlen(self::ERASED));
+
+            $leftOk = Pcre::matches('/(?:^|\(|\b(?:'.self::CONNECTORS.'|not))\s*$/', $left);
+            $rightOk = Pcre::matches('/^\s*(?:$|\)|(?:'.self::CONNECTORS.')\b)/', $right);
+
+            if (! $leftOk || ! $rightOk) {
+                throw new QueryGuardException(
+                    'A condition on a masked column ['.implode(', ', $columns).'] must stand on its '
+                    .'own, joined only by AND / OR / XOR / NOT or parentheses. Something else binds to '
+                    .'it — an operator, a cast or a second comparison — which changes what is being '
+                    .'compared (e.g. `379 = code >> 4` is a bisection, not an equality). Parenthesise '
+                    .'the comparison if you need to combine its result with something else.'
+                );
+            }
+
+            $offset = $position + strlen(self::ERASED);
+        }
+    }
+
+    /**
+     * The three vouched-for shapes for one column, parameterised by how a literal is
+     * spelled. ONE definition, two readers: the guard matches them against collapsed
+     * literals to verify, the audit redactor matches them against real literals to strip
+     * values. A second copy would let the two disagree about what a vetted term is.
+     *
+     * A table qualifier is part of the REFERENCE, so it is matched with the column —
+     * otherwise `gift_card_items.code = 'x'` would leave a dangling `items.` that the
+     * boolean-context check reads (correctly, on what it sees) as something binding to
+     * the term. count_rows resolves one table, so a qualifier can only name it; anything
+     * else is a MySQL error, not a bypass.
+     *
+     * `\s*=` immediately against the identifier is what keeps every other operator out:
+     * `!=`, `<>`, `<=>`, `>=`, `<=`, `>`, `<` all put a non-`=` character in that
+     * position, so they never match and their residue trips the erasure check. What
+     * these patterns canNOT see is what binds OUTSIDE the term — assertBooleanContext().
+     *
+     * @return array{null: string, in: string, eq: string}
+     */
+    private static function shapes(string $column, string $literal): array
+    {
+        // No back-ticks appear here: BOTH readers run normalizeForShapes() first, which
+        // turns them into spaces. Tolerating them in the pattern instead is what let the
+        // two paths disagree — the pattern then has to encode "a back-tick also separates
+        // tokens" at every position where a separator is required, and the one place that
+        // was missed (`\s+in`) leaked a plaintext credential into the audit log. Word
+        // boundaries are look-arounds so a qualifier can be matched with the column.
+        $ident = '[a-z0-9_]+';
+        $c = '(?:'.$ident.'\s*\.\s*)?(?<![a-z0-9_])'.preg_quote($column, '/').'(?![a-z0-9_])';
+
+        return [
+            // Tests presence, not a value — so it consumes no guess and hides no literal.
+            'null' => '/'.$c.'\s+is\s+(?:not\s+)?null\b/i',
+            // A set of full-value equalities; each item is one guess.
+            'in' => '/'.$c.'\s+in\s*\(\s*('.$literal.'(?:\s*,\s*'.$literal.')*)\s*\)/i',
+            'eq' => '/'.$c.'\s*=\s*'.$literal.'|'.$literal.'\s*=\s*'.$c.'/i',
+        ];
+    }
+
+    /**
+     * Erase every vouched-for term for $column from the scratch fragment, adding the
+     * number of literal values each consumed to $values.
+     */
+    private function eraseSafeTerms(string $scratch, string $column, int &$values): string
+    {
+        $shapes = self::shapes($column, self::LITERAL);
+
+        $scratch = Pcre::replace($shapes['null'], self::ERASED, $scratch);
+
+        $scratch = Pcre::replaceCallback(
+            $shapes['in'],
+            function (array $m) use (&$values): string {
+                $values += count(explode(',', $m[1]));
+
+                return self::ERASED;
+            },
+            $scratch
+        );
+
+        return Pcre::replaceCallback(
+            $shapes['eq'],
+            function () use (&$values): string {
+                $values++;
+
+                return self::ERASED;
+            },
+            $scratch
+        );
+    }
+
+    /**
+     * Replace the VALUES compared against masked columns with a placeholder, keeping the
+     * column and the kind of test. For the audit trail: the trail exists to answer "who
+     * asked about which column, and when", and it answers that from `masked_predicate`
+     * and this — but a filterable column is credential-shaped, and writing its plaintext
+     * into a persistent table would make the audit log itself a new place the secret
+     * lives. Losing "which value" costs detection of value-sweeping, which the CALL COUNT
+     * on a column already signals.
+     *
+     * Only the vetted shapes are rewritten, so a literal belonging to an ordinary column
+     * (`status = 'paid'`) is preserved and the trail stays useful.
+     *
+     * @param  list<string>  $columns  the filterable masked columns assertPredicate() reported
+     */
+    public function redactMaskedLiterals(string $rawFragment, array $columns): string
+    {
+        if ($columns === []) {
+            return $rawFragment;
+        }
+
+        // The placeholder below is only a trustworthy marker while the caller cannot spell
+        // it. assertPredicate() guarantees that for the package's own call path; this makes
+        // the method safe on its own terms rather than by convention.
+        self::assertNoControlCharacters($rawFragment);
+
+        // ONE left-to-right pass decides where every literal begins and ends, the way any
+        // correct scanner must. Matching literals a second time with a regex does not:
+        // a masked column's name spelled INSIDE an ordinary literal re-pairs the quotes,
+        // and the match then straddles the boundary and leaves the next term's value in
+        // place — `note = 'x code = ' AND code = 'SECRET'` redacted to
+        // `note = 'x code = [redacted]SECRET'`. Placeholders make the boundaries a fact
+        // rather than something each pattern has to re-derive.
+        $literals = [];
+        $template = Pcre::replaceCallback(
+            '/'.self::RAW_LITERAL.'/',
+            function (array $m) use (&$literals): string {
+                $literals[] = $m[0];
+
+                return self::PLACEHOLDER.(count($literals) - 1).self::PLACEHOLDER;
+            },
+            $rawFragment
+        );
+
+        // Terms are LOCATED in the normalised reading and CUT from the template by offset.
+        // Both steps matter. Locating here is what makes redaction see exactly what
+        // verification vouched for — the previous cut matched the raw text with the same
+        // patterns but a different input, and the one spelling where that mattered
+        // (`` `code`IN('secret') ``) wrote the credential to the audit log. Cutting from
+        // the template, not from the normalised copy, is what keeps the trail faithful:
+        // the operator reads back their own spelling, minus the values.
+        $normalized = self::normalizeForShapes($template);
+
+        /** @var list<array{int, int, string}> $cuts */
+        $cuts = [];
+
+        foreach ($columns as $column) {
+            $shapes = self::shapes($column, self::PLACEHOLDER.'\d+'.self::PLACEHOLDER);
+
+            foreach ([
+                'in' => $column.' IN ([redacted])',
+                'eq' => $column.' = [redacted]',
+            ] as $shape => $replacement) {
+                preg_match_all($shapes[$shape], $normalized, $matches, PREG_OFFSET_CAPTURE);
+                Pcre::assertNoError();
+
+                foreach ($matches[0] as [$text, $offset]) {
+                    $length = strlen($text);
+                    $absorbedLeft = false;
+                    $absorbedRight = false;
+
+                    // A back-tick reads as a SPACE in the normalised copy, so a quoted
+                    // identifier's quotes sit just outside the match even though the
+                    // identifier itself is inside it. Absorb them, or the trail keeps a
+                    // dangling `` ` `` where the term stood and reads as corrupted.
+                    while ($offset > 0 && $template[$offset - 1] === '`') {
+                        $offset--;
+                        $length++;
+                        $absorbedLeft = true;
+                    }
+
+                    while (($template[$offset + $length] ?? '') === '`') {
+                        $length++;
+                        $absorbedRight = true;
+                    }
+
+                    // An absorbed back-tick was also the only SEPARATOR when the caller
+                    // wrote no space — `…'S1'AND`pin_code`='S2'` would otherwise be recorded
+                    // as `…ANDpin_code = [redacted]`, where `AND` and the column have fused
+                    // into one token and the trail no longer parses as SQL. Put the
+                    // separator back, since that is what the back-tick was doing.
+                    $cuts[] = [
+                        $offset,
+                        $length,
+                        ($absorbedLeft ? ' ' : '').$replacement.($absorbedRight ? ' ' : ''),
+                    ];
+                }
+            }
+        }
+
+        // Right to left, so each cut's offset is still valid when it is applied. Overlaps
+        // cannot arise from the shapes as written, but a cut landing inside one already
+        // applied is skipped rather than trusted — an offset that no longer means what it
+        // meant is exactly the kind of state this method must not paper over.
+        usort($cuts, fn (array $a, array $b): int => $b[0] <=> $a[0]);
+
+        $redactedFrom = strlen($template);
+
+        /** @var list<string> $secrets values a vetted term compared a masked column against */
+        $secrets = [];
+
+        foreach ($cuts as [$offset, $length, $replacement]) {
+            if ($offset + $length > $redactedFrom) {
+                continue;
+            }
+
+            // Remember WHICH values this term consumed before the term disappears.
+            if (preg_match_all(
+                '/'.self::PLACEHOLDER.'(\d+)'.self::PLACEHOLDER.'/',
+                substr($template, $offset, $length),
+                $used
+            ) > 0) {
+                foreach ($used[1] as $index) {
+                    $secrets[] = $literals[(int) $index] ?? '';
+                }
+            }
+
+            Pcre::assertNoError();
+
+            $template = substr_replace($template, $replacement, $offset, $length);
+            $redactedFrom = $offset;
+        }
+
+        // Restore what was not redacted — EXCEPT a literal that repeats a value the vetted
+        // term already compared a masked column against. `voucher_code = 'S' AND note = 'S'`
+        // otherwise wrote the secret to the audit table under the ordinary column, which
+        // defeats the whole point by adding one `AND`. Matching on the literal's TEXT is
+        // deliberate: it needs no notion of which column the copy sits on, so a spelling
+        // nobody anticipated cannot route around it.
+        //
+        // Trimmed because absorbing a leading back-tick can put a separator space at the
+        // very start, where it separates nothing.
+        return trim(Pcre::replaceCallback(
+            '/'.self::PLACEHOLDER.'(\d+)'.self::PLACEHOLDER.'/',
+            function (array $m) use ($literals, $secrets): string {
+                $literal = $literals[(int) $m[1]] ?? '';
+
+                return in_array($literal, $secrets, true) ? '[redacted]' : $literal;
+            },
+            $template
+        ));
+    }
+}

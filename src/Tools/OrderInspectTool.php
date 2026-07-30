@@ -72,7 +72,7 @@ class OrderInspectTool extends AbstractDiagnosticTool
         $id = (int) $validated['order_id'];
         $config = $this->config();
         $connection = (string) config('mcp.read.connection', 'mcp_ro');
-        $this->applyReadTimeout($connection);
+        $this->prepareReadSession($connection);
 
         $table = (string) ($config['table'] ?? '');
         $idColumn = (string) ($config['id_column'] ?? 'id');

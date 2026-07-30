@@ -167,6 +167,36 @@ applies this Passport bootstrap automatically when channel B is on (opt out with
   `read_query` **rejects JOINs and comma-joins** (a multi-table result has no single source table and
   would fall back to name-based masking, letting a per-table-masked column leak). Audit coverage with
   `php artisan mcp:masking:audit`.
+- **Filterability is a separate decision from visibility.** Masking a column also removes it from every
+  predicate (filtering on a secret turns a row count into an existence oracle) — but diagnosis often
+  needs to *ask* about a value it already holds, without ever *seeing* it: a voucher code quoted in a
+  customer's ticket, an order reference from an e-mail. **`masking.filterable`** (table-pattern =>
+  column-patterns) marks a column that stays fully masked in output yet may be referenced in a
+  `count_rows` predicate — and only as `col = 'value'`, `col IN ('a','b')` or `col IS [NOT] NULL`, with
+  the value **quoted** (a bare number would compare numerically and match on a prefix). Ranges,
+  `LIKE`/`REGEXP`, arithmetic and bitwise operators, casts, functions wrapping the column and comparisons
+  to another column are refused: those make a masked value *searchable* instead of confirmable. The term
+  must also stand on its own, joined only by `AND`/`OR`/`XOR`/`NOT` — otherwise an operator could bind to
+  a vetted equality and change what is compared (`'379' = code >> 4` is a bisection, not an equality).
+  Deny-by-default (empty map ships) and table-qualified; a wildcard table key is dropped rather than
+  honoured, since filterability is a judgement about one column in one table. **Enable it only where the
+  value space is too large to walk (≳2^40 — a 10+ character code, a UUID, a hash).** The 50-value cap is
+  per call, not per caller: at the shipped throttle of 60 req/min it still allows ~4.3M guesses a day, so
+  an 8-digit reference falls in ~23 days and a 6-digit code in ~4 hours. Order/invoice numbers and external
+  references are usually sequential — not candidates. Note also that the compared value reaches MySQL as a
+  literal, so it can land in `general_log` / `slow_query_log` / APM traces; check those before enabling.
+  Never for low-entropy personal data (`email` is a one-call membership oracle, `date_of_birth` has ~29k
+  values): there the count alone answers "is this person in your database". Columns used this way are
+  recorded in the audit trail
+  (`masked_predicate`), `schema_describe` reports a `filterable` flag per column, and
+  `mcp:masking:audit` lists them for review.
+- **Proving a duplicate without revealing the value:** `masking.partial` accepts `fingerprint`, which
+  emits a keyed HMAC of the value (`[fp:9a3c1f2b7d04]`) instead of the placeholder. Equal values read as
+  equal fingerprints, so "did this card issue the same code twice" is answerable from ordinary masked
+  output with no predicate relaxation at all. Keyed off `APP_KEY` (nobody can confirm a candidate value
+  offline; nothing correlates across deployments) and fail-closed without one. It does reveal the
+  column's equivalence classes — right for an identifier, a linkage leak for personal data, so it is
+  opt-in per exact column name. (`last4` is digits-only — it mangles a hex code; use `fingerprint`.)
 - **Capabilities** (`read` / `write` / `command:run`) are stored in `mcp_*` tables and managed via
   artisan commands — never in the repo.
 
@@ -179,8 +209,8 @@ trail (if the call cannot be logged, no data is returned).
 | Tool | Capability | What it does |
 |---|---|---|
 | `read_query` | `read` | Ad-hoc `SELECT` against `mcp_ro`. SELECT-only, single statement, forced LIMIT, blocked tables refused, sensitive columns + nested JSON masked. To keep masking from being evaded, the projection allows only `*` / `t.*` / bare columns / numeric literals — **function calls, expressions, aliasing, `UNION`/`INTERSECT`/`EXCEPT`, CTEs, `FROM`-subqueries, JOINs/comma-joins and JSON extraction are rejected** (each can surface a column past name-based or table-qualified masking). Single-table only — aggregates live in `count_rows`. |
-| `count_rows` | `read` | Row count for a table, optional `WHERE`. The projection is fixed to `COUNT(*)` (never a column value), the table must be a plain non-blocked identifier, and the assembled query is guarded. Fills the aggregation gap `read_query` leaves. |
-| `schema_describe` | `read` | Lists readable tables, or a table's columns. Blocked tables are hidden; each column notes whether its values are masked. Returns **no row data**. |
+| `count_rows` | `read` | Row count for a table, optional `WHERE`. The projection is fixed to `COUNT(*)` (never a column value), the table must be a plain non-blocked identifier, and the assembled query is guarded. Masked columns may not be referenced — **except** those the project marks `masking.filterable`, which accept an equality test against a value the caller already holds (never a range, `LIKE` or function). Fills the aggregation gap `read_query` leaves. |
+| `schema_describe` | `read` | Lists readable tables, or a table's columns. Blocked tables are hidden; each column notes whether its values are `masked` and whether it is `filterable` — freely for an un-masked column, **equality-only in `count_rows`** for a masked one. Returns **no row data**. |
 | `order_inspect` | `read` | Example domain tool — fetches one record + related rows by id. **Config-driven**; only registers once `mcp.tools.order_inspect` is set, so the package ships no project-specific schema. |
 
 The server exposing these tools is registered in the app (not auto-edited by `mcp:install`).

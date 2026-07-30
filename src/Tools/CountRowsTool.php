@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Decocode\LaravelMcp\Tools;
 
 use Decocode\LaravelMcp\Capabilities\Capability;
-use Decocode\LaravelMcp\Security\ColumnMasker;
+use Decocode\LaravelMcp\Security\MaskedPredicateGuard;
 use Decocode\LaravelMcp\Security\QueryGuard;
 use Decocode\LaravelMcp\Security\QueryGuardException;
 use Decocode\LaravelMcp\Security\TableBlocklist;
@@ -29,18 +29,31 @@ use Laravel\Mcp\Request;
  * reference a masked column (`WHERE pesel LIKE '44%'` is refused) — so a
  * sensitive value cannot be extracted bit-by-bit through the count. Filtering
  * on ordinary columns (status, created_at, …) is unaffected.
+ *
+ * EXCEPTION (0.3.4): a column the project explicitly lists in
+ * `masking.filterable` may be tested for EQUALITY here while staying masked in
+ * output — `count_rows(gift_card_items, "voucher_code = 'a1b2c3d4e5'") → 2` answers
+ * "did this code get issued twice" using a value the operator already holds from
+ * the customer's ticket, and reveals nothing else (the projection is `COUNT(*)`;
+ * no row data exists in the response to leak). This tool takes the relaxation
+ * first, and read_query separately, because its predicate is structurally the
+ * narrowest in the package: a pure boolean WHERE with set operations, GROUP BY,
+ * ORDER BY, HAVING and subqueries already refused, so the shape allow-list has a
+ * small, auditable surface. MaskedPredicateGuard vets the shape; the columns used
+ * land in the audit trail.
  */
 class CountRowsTool extends AbstractDiagnosticTool
 {
     protected string $name = 'count_rows';
 
-    protected string $description = 'Count rows in a table, optionally filtered by a WHERE condition '
-        .'(which may not reference masked columns). Returns only an aggregate integer — never row data.';
+    protected string $description = 'Count rows in a table, optionally filtered by a WHERE condition. '
+        .'Masked columns may not be referenced, except those the project marks filterable — those accept '
+        .'an equality test against a value you already hold. Returns only an aggregate integer — never row data.';
 
     public function __construct(
         private QueryGuard $guard,
         private TableBlocklist $blocklist,
-        private ColumnMasker $masker,
+        private MaskedPredicateGuard $predicateGuard,
     ) {}
 
     public function schema(JsonSchema $schema): array
@@ -49,7 +62,12 @@ class CountRowsTool extends AbstractDiagnosticTool
             'table' => $schema->string()->required()
                 ->description('Table to count (a plain identifier).'),
             'where' => $schema->string()
-                ->description('Optional SQL boolean condition, without the WHERE keyword.'),
+                ->description('Optional SQL boolean condition, without the WHERE keyword. A masked column '
+                    ."may appear only if the project marks it filterable, and then only as `col = 'value'`, "
+                    ."`col IN ('a','b')` or `col IS [NOT] NULL` — the value must be QUOTED, the term must "
+                    .'stand on its own (joined only by AND/OR/NOT), and at most '
+                    .MaskedPredicateGuard::MAX_VALUES.' values may be tested per call. '
+                    .'schema_describe reports which columns qualify.'),
         ];
     }
 
@@ -82,32 +100,23 @@ class CountRowsTool extends AbstractDiagnosticTool
             throw new QueryGuardException("Table [{$table}] is blocked from MCP access.");
         }
 
-        // The `where` is meant to be a boolean condition, not a place to smuggle extra
-        // clauses. Strip single-quoted literals first so a value like 'union dues' /
-        // 'order by phone' is not mistaken for a keyword. Reject set operations and any
-        // injected GROUP BY / ORDER BY / HAVING: each would turn the count into a
-        // grouping/ordering oracle over a masked column (the sister of read_query's tail
-        // guard) instead of a plain filtered count.
-        $whereScan = (string) preg_replace('/\'(?:[^\'\\\\]|\\\\.)*\'/', "''", $where);
-        if ($where !== '' && preg_match('/\b(union|intersect|except|group\s+by|order\s+by|having)\b/i', $whereScan) === 1) {
-            throw new QueryGuardException('The WHERE condition may only be a boolean expression (no set operations, GROUP BY, ORDER BY or HAVING).');
-        }
-
-        // A subquery in the fragment queries another table; masking here is resolved
-        // under the COUNTED table, so a per-table masked column inside it (e.g.
-        // `customers.name` in a subquery over `orders`) would slip past the check below
-        // and the count becomes an oracle for it. Same guard read_query applies.
-        if ($where !== '') {
-            $this->guard->assertNoSubquery("SELECT 1 WHERE {$where}");
-        }
-
-        // A count filtered on a masked column would be an existence oracle for
-        // that PII (`WHERE pesel LIKE '44%'`). Refuse any masked-column reference.
-        // Table-qualified (0.3.0): the counted table is known, so per-table masking
-        // is honoured too. read_query applies the same guard to its filter/sort tail.
-        if (($maskedRef = $this->masker->firstMaskedIdentifier($whereScan, $table)) !== null) {
-            throw new QueryGuardException("The WHERE condition may not reference the masked column [{$maskedRef}].");
-        }
+        // A count filtered on a masked column would be an existence oracle for that
+        // PII (`WHERE pesel LIKE '44%'`), so a masked column is refused — EXCEPT the
+        // ones the project listed in `masking.filterable` (0.3.4), which are held to a
+        // full-value equality test instead. Table-qualified (0.3.0): the counted table
+        // is known, so per-table masking is honoured too.
+        //
+        // The whole predicate policy lives behind ONE call on purpose — collapse
+        // literals → refuse non-boolean shapes (set ops, injected clauses, subqueries) →
+        // refuse non-filterable masked columns → vet shape and boolean context. The order
+        // matters and read_query is expected to reuse it, so assembling the steps at each
+        // call site would invite a copy that quietly skips one. An earlier cut left the
+        // first two here and the guard's own docblock over-claimed as a result.
+        //
+        // NOTE the asymmetry: read_query's own tail guard has NO such exemption — it
+        // scans WHERE together with ORDER BY, where a masked column stays an order
+        // oracle. Only count_rows honours `filterable` today.
+        $maskedPredicate = $this->predicateGuard->assertPredicate($where, $table);
 
         $sql = "SELECT COUNT(*) AS aggregate FROM `{$table}`"
             .($where !== '' ? " WHERE {$where}" : '');
@@ -120,14 +129,41 @@ class CountRowsTool extends AbstractDiagnosticTool
         }
 
         $connection = (string) config('mcp.read.connection', 'mcp_ro');
-        $this->applyReadTimeout($connection);
+        $this->prepareReadSession($connection);
+
+        // A predicate on a masked column was vetted assuming standard quoting. If the
+        // session could not be pinned to it, that assumption is unverified — refuse this
+        // one class of query rather than run it on a premise nobody established. An
+        // ordinary count is unaffected: there the blanket masked-column refusal applies.
+        if ($maskedPredicate !== []) {
+            $this->assertSqlModePinned();
+        }
 
         $count = (int) (DB::connection($connection)->selectOne($sql)->aggregate ?? 0);
+
+        $audit = [
+            'table' => $table,
+            // The VALUE tested against a masked column is stripped before the trail is
+            // written: a filterable column is credential-shaped, and the audit table is
+            // persistent, so keeping the plaintext would make the trail itself another
+            // place the secret lives. The column name and the kind of test survive, and
+            // the call count on a column is what actually signals value-sweeping.
+            'where' => $maskedPredicate === []
+                ? $where
+                : $this->predicateGuard->redactMaskedLiterals($where, $maskedPredicate),
+        ];
+
+        // Recorded as its own field rather than left to be re-derived from the WHERE
+        // text: with a credential-shaped column the trail is worth more than the refusal
+        // we deliberately did not make, so it has to be greppable without parsing SQL.
+        if ($maskedPredicate !== []) {
+            $audit['masked_predicate'] = $maskedPredicate;
+        }
 
         return [
             'payload' => ['table' => $table, 'count' => $count],
             'row_count' => $count,
-            'audit_params' => ['table' => $table, 'where' => $where],
+            'audit_params' => $audit,
         ];
     }
 }

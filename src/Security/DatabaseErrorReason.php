@@ -54,6 +54,11 @@ final class DatabaseErrorReason
         // theoretical guard — QueryException always carries a non-null previous
         // Throwable (its constructor requires one) whose PDO message has no such
         // tail, so this path is not exercised in practice.
+        // The `(string)` cast is deliberate HERE, and is the safe direction for once: if
+        // the match cannot run, the reason becomes empty and the caller below substitutes
+        // the generic message. Everywhere else in this namespace that cast hides a scan
+        // that did not happen (see Pcre); on an error path whose only job is to WITHHOLD
+        // detail, losing the text is the outcome we want.
         $reason = trim((string) preg_replace('/\s*\(Connection:.*$/s', '', $reason));
 
         return $reason !== '' ? $reason : self::GENERIC;

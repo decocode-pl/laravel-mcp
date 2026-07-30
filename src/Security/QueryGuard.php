@@ -50,7 +50,7 @@ class QueryGuard
 
         // Collapse whitespace so multi-word phrases like "into  outfile"
         // (padded with extra spaces/tabs/newlines) cannot slip past the matcher.
-        $lower = strtolower((string) preg_replace('/\s+/', ' ', $sql));
+        $lower = strtolower(Pcre::replace('/\s+/', ' ', $sql));
 
         if (! $this->startsWithAllowed($lower)) {
             throw new QueryGuardException('Only read queries (SELECT/WITH/SHOW/DESCRIBE/EXPLAIN) are allowed.');
@@ -109,13 +109,13 @@ class QueryGuard
 
         // Set operations graft a second SELECT's columns under the FIRST SELECT's
         // (innocuous) names, evading name-based masking. Reject them (any depth).
-        if (preg_match('/\b(union|intersect|except)\b/', $lower) === 1) {
+        if (Pcre::matches('/\b(union|intersect|except)\b/', $lower)) {
             throw new QueryGuardException('Set operations (UNION/INTERSECT/EXCEPT) are not allowed in read_query.');
         }
 
         // JSON extraction/tabulation pulls values out of a JSON column past the
         // JsonScrubber (which only masks whole JSON payloads). Reject it.
-        if (preg_match('/\bjson_(extract|value|unquote|query|table)\b|->>?/', $lower) === 1) {
+        if (Pcre::matches('/\bjson_(extract|value|unquote|query|table)\b|->>?/', $lower)) {
             throw new QueryGuardException('JSON extraction (json_extract / json_table / -> / ->>) is not allowed in read_query.');
         }
 
@@ -127,7 +127,7 @@ class QueryGuard
         // live in ORDER BY, which guardProjection does not inspect for functions.
         // read_query needs no window analytics: reject the whole family (deny-on-doubt).
         // `\b` on both sides so a column like `handover`/`window_start` is not tripped.
-        if (preg_match('/\bover\b|\bwindow\b/', $lower) === 1) {
+        if (Pcre::matches('/\bover\b|\bwindow\b/', $lower)) {
             throw new QueryGuardException('Window functions (OVER / WINDOW) are not allowed in read_query.');
         }
 
@@ -144,7 +144,7 @@ class QueryGuard
         $projection = trim($this->extractProjection($lower));
 
         // Strip a leading DISTINCT / ALL modifier before inspecting items.
-        $projection = (string) preg_replace('/^(distinct|all)\b\s*/', '', $projection);
+        $projection = Pcre::replace('/^(distinct|all)\b\s*/', '', $projection);
 
         if ($projection === '') {
             throw new QueryGuardException('Empty projection.');
@@ -172,7 +172,7 @@ class QueryGuard
         // single check instead of pattern-matching each shape. count_rows and
         // order_inspect own their SQL and never reach here. Checked AFTER the
         // projection loop, which has already rejected functions/aliasing.
-        if (preg_match('/\bfrom\b/', $lower) === 1 && $this->singleTableFrom($sql) === null) {
+        if (Pcre::matches('/\bfrom\b/', $lower) && $this->singleTableFrom($sql) === null) {
             throw new QueryGuardException(
                 'read_query requires a single, unambiguous source table — JOINs, '
                 .'comma-joins and multi-table FROM are not allowed (they evade '
@@ -201,11 +201,18 @@ class QueryGuard
             return null;
         }
 
-        return (string) preg_split(
+        $parts = preg_split(
             '/\s+(where|group|having|order|limit|union|for|into|window)\b/',
             $m[1],
             2
-        )[0];
+        );
+
+        // On failure preg_split returns false, and reading [0] off it yields null → '',
+        // i.e. "this SELECT has no FROM clause" — which is how a single-table check stops
+        // resolving the table its masking decisions depend on.
+        Pcre::assertNoError();
+
+        return (string) ($parts[0] ?? '');
     }
 
     /**
@@ -249,7 +256,7 @@ class QueryGuard
      */
     public function assertNoSubquery(string $sql): void
     {
-        if (preg_match('/\(\s*select\b/', $this->normalize($sql)) === 1) {
+        if (Pcre::matches('/\(\s*select\b/', $this->normalize($sql))) {
             throw new QueryGuardException('Subqueries are not allowed; query one table at a time.');
         }
     }
@@ -258,11 +265,14 @@ class QueryGuard
     {
         $lower = $this->normalize($sql, neutralizeBackticks: true);
 
-        if (preg_match('/\b(where|having|group\s+by|order\s+by)\b.*$/s', $lower, $m) === 1) {
-            return trim($m[0]);
-        }
+        $found = preg_match('/\b(where|having|group\s+by|order\s+by)\b.*$/s', $lower, $m);
 
-        return '';
+        // An engine failure here would return '' — "this SELECT has no filter/sort tail" —
+        // and the masked-column scan that reads this tail would then have nothing to look
+        // at. That is the oracle guard switching itself off, so it refuses instead.
+        Pcre::assertNoError();
+
+        return $found === 1 ? trim($m[0]) : '';
     }
 
     /**
@@ -287,11 +297,13 @@ class QueryGuard
 
         $projection = trim($this->extractProjection($lower));
 
-        if (preg_match('/^distinct\b\s*/', $projection) !== 1) {
+        // Pcre::matches, not `!== 1`: a failure here reads as "not a DISTINCT projection"
+        // and skips the dedup-oracle scan entirely.
+        if (! Pcre::matches('/^distinct\b\s*/', $projection)) {
             return null;
         }
 
-        return (string) preg_replace('/^distinct\b\s*/', '', $projection);
+        return Pcre::replace('/^distinct\b\s*/', '', $projection);
     }
 
     /**
@@ -310,17 +322,24 @@ class QueryGuard
     {
         $lower = $this->normalize($sql, neutralizeBackticks: true);
 
-        if (preg_match_all(
+        $found = preg_match_all(
             '/\b(?:order|group)\s+by\s+(.+?)(?=\s+(?:where|having|order\s+by|group\s+by|limit|offset|for|into|window)\b|$)/',
             $lower,
             $clauses
-        ) === 0) {
+        );
+
+        // `false === 0` is false, so an engine failure used to fall THROUGH this early
+        // return into an empty loop and answer "no positional sort" — the permissive
+        // answer, from a check that exists to deny on doubt.
+        Pcre::assertNoError();
+
+        if ($found === 0) {
             return false;
         }
 
         foreach ($clauses[1] as $clause) {
             foreach (explode(',', $clause) as $term) {
-                $term = trim((string) preg_replace('/\s+(asc|desc)$/', '', trim($term)));
+                $term = trim(Pcre::replace('/\s+(asc|desc)$/', '', trim($term)));
 
                 if ($term !== '' && ctype_digit($term)) {
                     return true;
@@ -452,7 +471,7 @@ class QueryGuard
         // table — the flat result mixes columns we cannot attribute to one table →
         // null. read_query already rejects these in guardProjection(); this stays
         // as defence-in-depth for any other caller.
-        if (preg_match('/\bjoin\b|\bstraight_join\b/', $clause) === 1 || str_contains($clause, ',')) {
+        if (Pcre::matches('/\bjoin\b|\bstraight_join\b/', $clause) || str_contains($clause, ',')) {
             return null;
         }
 
@@ -470,7 +489,7 @@ class QueryGuard
     {
         $sql = rtrim(trim($sql), ';');
 
-        if (preg_match('/^\s*(show|desc|explain)/i', $sql) === 1) {
+        if (Pcre::matches('/^\s*(show|desc|explain)/i', $sql)) {
             return $sql;
         }
 
@@ -490,7 +509,7 @@ class QueryGuard
                 $replacement = 'LIMIT '.min((int) $m[1], $max).$offset;
             }
 
-            return rtrim((string) preg_replace($pattern, '', $sql)).' '.$replacement;
+            return rtrim(Pcre::replace($pattern, '', $sql)).' '.$replacement;
         }
 
         return $sql.' LIMIT '.$max;
@@ -513,7 +532,7 @@ class QueryGuard
             return str_contains($lowerSql, $keyword);
         }
 
-        return preg_match('/\b'.preg_quote($keyword, '/').'\b/', $lowerSql) === 1;
+        return Pcre::matches('/\b'.preg_quote($keyword, '/').'\b/', $lowerSql);
     }
 
     private function hasMultipleStatements(string $sql): bool
@@ -564,7 +583,7 @@ class QueryGuard
             $cleaned = str_replace('`', ' ', $cleaned);
         }
 
-        return strtolower((string) preg_replace('/\s+/', ' ', $cleaned));
+        return strtolower(Pcre::replace('/\s+/', ' ', $cleaned));
     }
 
     private function stripComments(string $sql): string

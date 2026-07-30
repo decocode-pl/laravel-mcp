@@ -3,6 +3,188 @@
 All notable changes to `decocode/laravel-mcp` are documented here.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.3.4] - 2026-07-30
+
+### Added — visibility and filterability are no longer the same decision
+Masking a column used to remove it from every predicate: the 0.3.3 oracle guards refuse any masked
+column in a `WHERE`, because filtering on a secret turns a row count into an existence oracle. That
+conflated two different questions — *may the caller SEE this value* and *may the caller ASK about a
+value it already holds*. In practice the second is what diagnosis needs: a voucher code quoted in a
+customer's ticket, an order reference from an e-mail. Until now the only way to make such a column
+filterable was to un-mask it, i.e. to start printing credentials into session transcripts — the wrong
+side of the trade, and the same leak class we open tickets about.
+- **`masking.filterable`** (table-pattern => column-patterns) marks a column that stays **fully masked
+  in output** but may be referenced in a `count_rows` predicate. Deny-by-default and table-qualified:
+  nothing is filterable unless a project lists it, and never without table context. **An upgrade
+  changes no behaviour** — the shipped map is empty.
+- **`MaskedPredicateGuard`** restricts those references to `col = 'value'`, `col IN ('a','b')` and
+  `col IS [NOT] NULL`, with the value **quoted**. `LIKE`/`REGEXP`/`MATCH`, ranges, `IS TRUE`, `NOT IN`,
+  arithmetic and bitwise operators, casts like `BINARY`, any function wrapping the column, comparisons
+  to another column, `COLLATE` and comments are all refused — those are what make a masked value
+  *searchable* rather than confirmable, and they are the actual oracles. At most 50 values per call (an
+  `OR` chain counts like an `IN`, and the cap spans columns, so group testing cannot dodge it).
+- Two checks, both required, because **verifying a term in isolation is not enough** — an adversarial
+  re-audit of the first cut broke it twice, and both holes had the same root cause: the term matched a
+  vouched-for shape while its NEIGHBOURS changed what it meant.
+  - `'379' = code >> 4` — a real literal equality, but MySQL binds `>>` tighter, so the comparison is
+    against a *shifted* value. Bisection recovers the value in ~21 calls, and one masked `&` group-tests
+    half the domain while counting as a single value against the cap.
+  - `code = 'known' = other_code` — two individually-legal terms chained, so the first term's boolean
+    RESULT becomes an operand of the second, i.e. a comparison to another masked column.
+
+  So: **(a) allow-list by erasure** — every vouched-for term is replaced by a sentinel, and if the
+  column's name still appears anywhere afterwards the reference sat in a context we do not vouch for, so
+  an unanticipated operator fails CLOSED by its residue rather than by being enumerated; and **(b) a
+  boolean-context check** — each erased term must be delimited by `AND`/`OR`/`XOR`/`NOT`, a parenthesis
+  or the fragment's edge, so nothing else can bind to a comparison we vetted. (`&&`/`||` are not accepted
+  as connectors: `||` is concatenation under `PIPES_AS_CONCAT`, so its meaning is environment-dependent.)
+- **Bare numbers are refused as values.** On a string column MySQL coerces both sides to double and a
+  non-numeric string coerces to its leading digits, so `code = 6069` is true for *every* value starting
+  `6069`, and `code = 0` for every value starting with a non-digit — a prefix oracle wearing an
+  equality's clothes. Nothing is lost by requiring quotes: `col = '12345'` compares exactly on a numeric
+  column too, because there MySQL converts the literal to the column's type.
+- The whole policy sits behind **one entry point** (`assertPredicate`), which collapses string literals
+  itself and applies the steps in the only correct order, so a second caller — `read_query`, next — cannot
+  assemble them wrongly or skip one. A wildcard table key in `masking.filterable` is **dropped, not
+  honoured**: it would grant predicate access across every table in the schema, including unreviewed ones,
+  and filterability is a judgement about one column in one table. `mcp:masking:audit` reports the drop.
+- **Why `count_rows` first and `read_query` separately:** this tool's predicate is structurally the
+  narrowest in the package — a pure boolean `WHERE`, with set operations, `GROUP BY`, `ORDER BY`,
+  `HAVING` and subqueries already refused — so the shape allow-list has a small, auditable surface, and
+  the response carries no row data to leak. `read_query` scans `WHERE` and `ORDER BY` as one tail; the
+  same relaxation there requires splitting them first (an `ORDER BY` on a masked column stays an order
+  oracle) and is a separate change. `read_query` is untouched here, by construction: the exemption is an
+  explicit opt-in parameter that both of its call sites leave off.
+- **Safe only where the value space is too large to walk (≳2^40)** — a 10+ character code, a UUID, a hash.
+  The 50-value cap is per CALL, not per caller: at the shipped throttle of 60 req/min it still permits
+  ~4.3 million guesses a day, so an 8-digit reference falls in ~23 days and a 6-digit code in ~4 hours.
+  Order numbers, invoice numbers and external references are usually sequential or short — not candidates,
+  despite reading like "references". **Never** for low-entropy personal data: `email` is a one-call
+  membership oracle against a guessed address, `date_of_birth` has ~29k values, `postcode` ~30k. Entropy is
+  schema-specific, which is why the policy lives in the project's config while the mechanism lives in the
+  package. The compared value also reaches MySQL as a statement literal, so it can appear in `general_log`
+  / `slow_query_log` / APM traces — check those sinks before enabling.
+- Columns used this way are recorded in the audit trail as their own `masked_predicate` field — with a
+  credential-shaped column, a greppable trail of who asked and when is worth more than the refusal we
+  deliberately did not make. The **value** is stripped before the trail is written
+  (`voucher_code = [redacted]`, while an ordinary column's literal like `status = 'paid'` is preserved):
+  the audit table is persistent, so recording the plaintext would make the trail itself another place the
+  secret lives. Losing "which value" costs detection of value-sweeping, which the call count on a column
+  already signals.
+- `schema_describe` now reports a **`filterable`** flag per column, so the capability is discoverable
+  without provoking a rejection. `mcp:masking:audit` lists filterable masked columns as a recorded
+  decision (not a gap — it does not fail `--strict`), so a reviewer sees them without reading the config.
+
+### Added — `fingerprint` partial masker: prove a duplicate without revealing the value
+`[masked]` destroys the answer to "are these two rows the same value?", which is exactly the question
+behind a whole class of defects (one gift card issuing two identical voucher codes, a repeated external
+reference, a duplicated invoice number). `'partial' => ['voucher_code' => 'fingerprint']` emits a
+keyed, truncated HMAC — `[fp:9a3c1f2b7d04]` — so equal values read as equal fingerprints while the
+value never leaves the server. **No predicate relaxation is involved**, which makes it the cheapest way
+to settle a duplicate report.
+- Keyed off `APP_KEY` under a purpose-bound label: a caller holding a candidate value cannot confirm it
+  (unlike an unsalted hash, which is brute-forced offline for a short code), and fingerprints never
+  correlate across deployments. **Fail-closed**: less than 16 bytes of decoded key material → the full
+  placeholder, never a weak fingerprint (the key's strength *is* the fingerprint's strength, so
+  "non-empty" is not a sufficient test).
+- **Precondition:** never fingerprint a column whose values appear un-masked anywhere else in the exposed
+  schema (a copy under another name, a table outside `table_patterns`, a view). The message is the bare
+  value — deliberately, so equal values link across columns — but one visible plaintext occurrence then
+  lets a caller build a value→fingerprint dictionary and lift the mask without ever learning the key.
+  `mcp:masking:audit` lists fingerprinted columns so this stays reviewable.
+- 12 hex characters (48 bits) so a collision inside one table is ~1e-4 at 300k distinct values —
+  "same fingerprint" reads as "same value" in practice. Applies to nested JSON keys too.
+- Residual and accepted: a fingerprint reveals the column's **equivalence classes**. For an identifier
+  that is the point; for `email`/`date_of_birth` it links rows to the same person — hence opt-in per
+  exact column name. Note `last4` is digits-only and produces garbage on an alphanumeric code
+  (`a1b2c3d4e5` → `****2345`, the digits it happens to contain); `fingerprint` is the masker for codes.
+
+### Hardened — the read session no longer *assumes* a standard `sql_mode`
+Every SQL guard in this package reads quotes the standard way: literal stripping assumes backslash
+escaping, and a double-quoted token is treated as a string, never an identifier. `NO_BACKSLASH_ESCAPES`
+and `ANSI_QUOTES` invert both, and under them a crafted literal can re-pair the quotes a scanner sees —
+hiding a masked column from the oracle guard entirely, so no shape check runs at all. That was a premise
+the package only hoped for; it now **pins it on its own read session** (`NO_BACKSLASH_ESCAPES` and
+`ANSI_QUOTES` removed from `sql_mode` before each query, surgically — the current mode is read and only
+those two flags dropped, so STRICT modes and `ONLY_FULL_GROUP_BY` are untouched; best-effort, MySQL-only).
+This closes the environmental half of a residuum that predates the change and affects the blanket refusal
+too; the quote-agnostic stripper that fixes the parsing side at the source follows with the `read_query`
+predicate work, in one adversarial re-audit pass rather than two.
+
+### Fixed — a regex that did not RUN was being read as a regex that matched NOTHING
+**This one reaches back to 0.3.3 and earlier: upgrade rather than pin.** Every scanner in this package
+answers "does this SQL contain something we refuse", and `preg_*` reports an engine failure with
+`null`/`false`. The package cast that away — `(string) null` is `''` — so a subject the engine could not
+finish handed the scanners an EMPTY string, in which nothing matches and everything is therefore allowed.
+Reproduced with ~16 KB of backslashes inside a properly closed literal (legal SQL, parsed happily by
+MySQL), which exhausts the PCRE JIT stack:
+- in `count_rows`, the masked-column policy read `''` → no set-operation scan, no subquery check, no
+  masked identifier, no shape check. **The blanket refusal shipped in 0.3.3 fails the same way**, so this
+  was not confined to the 0.3.4 relaxation;
+- in `read_query`, `TableBlocklist::firstBlockedReference()` scrubbed the statement to `''` and reported
+  **no blocked table** — verified: `SELECT id FROM sessions WHERE x <> '<32 KB>'` returned `null` where
+  the short form correctly returns `sessions`. `read_query` caps no lengths, so this was reachable with
+  one ordinary tool call.
+- **`Pcre::replace()` / `replaceCallback()` / `matches()` / `assertNoError()`** now refuse instead of
+  returning a degraded subject, and every scan in `QueryGuard`, `ColumnMasker`, `TableBlocklist`,
+  `PatternMatcher`, `JsonScrubber` and `MaskedPredicateGuard` goes through them.
+- The same trap exists in `preg_match`, in the opposite direction from how it reads. Almost every check
+  here is written *"if the pattern MATCHES, refuse"* — and on an engine failure `false === 1` is `false`,
+  so the refusal does not happen. `=== 1` therefore fails **open**, not closed, for the shape this package
+  writes most: the C0-control-character check, the RESIDUE check (the whole basis for "an operator nobody
+  anticipated fails closed"), the comment ban, the set-operation scan, `PatternMatcher::matches()`
+  (`false` = "this column is NOT masked" — the single predicate all masking rests on), `JsonScrubber`
+  (an unrecognised payload is returned **un-scrubbed**), `QueryGuard::filterClauses()` (`''` = "no
+  WHERE/ORDER tail", leaving the oracle guard nothing to scan) and `distinctProjection()`. All now go
+  through `Pcre::matches()`. `preg_match_all` is in the same family — its `false` is indistinguishable
+  from "no matches" once the result array is read.
+- A predicate is additionally capped at **4096 bytes** (`MaskedPredicateGuard::MAX_LENGTH`), a defence
+  that cannot itself fail because it runs before any pattern touches the text, and `assertPredicate()`
+  refuses a non-empty predicate that collapses to nothing — by definition the state in which the guard
+  checked nothing.
+- The two paths that read a predicate's text now share **one length-preserving normalisation**. They had
+  drifted twice: verification read back-ticks as spaces while redaction read them raw, so
+  `` `voucher_code`IN('secret') `` — one character away from a spelling that WAS covered — passed the
+  guard and wrote the credential to `mcp_audit_log` in the clear. Redaction now locates vetted terms in
+  the normalised reading and cuts them out of the original by offset, instead of matching the raw text a
+  second time with its own idea of the rules. The audit trail keeps the operator's own spelling, minus the
+  values.
+- C0 control characters are refused at `redactMaskedLiterals()` as well as `assertPredicate()`: the
+  marker-forgery argument was stated in a comment and enforced in only one of the two public entry points.
+- A value the predicate compared a masked column against is now redacted **everywhere it appears** in the
+  recorded fragment, not only inside the vetted term: `voucher_code = 'S' AND note = 'S'` used to write
+  the secret out in full under the ordinary column, defeating the redaction with one extra `AND`.
+  Absorbing an identifier's back-ticks no longer fuses tokens either (`…ANDpin_code`), so the trail stays
+  parseable.
+
+### Fixed — `mcp:masking:audit --strict` exited 0 on a defect it had just printed in red
+A fingerprinted column whose plaintext is readable elsewhere is reversible with a value→digest dictionary
+and no key — the command detects it and prints it with `error()`, but the exit code counted only findings
+and skipped tables, in both renderers. A text run also signed off with a green
+"No unmasked PII-suspect columns found" as its LAST line. The two detections added in this release had
+inherited an exemption ("recorded decisions, so they do not fail `--strict`") written for their
+neighbours. Now: a reversible fingerprint **fails** `--strict` and the green summary is replaced by a
+warning when the config contradicts itself. An unmatched `filterable` rule stays non-blocking on purpose —
+it grants nothing, so it fails safe — and the message now says plainly that the check compares column
+NAMES, so the same values under a different name are not covered.
+
+### Fixed — a failed `sql_mode` pin was reported on two of three paths, and never de-duplicated
+Two of the three ways pinning can quietly fail returned from inside the `try`, jumping over the reporting
+block entirely, while the docblock promised the opposite; the exception path reported twice. The
+"report once" flag lived on the tool INSTANCE, and tools are resolved from the container on every
+`tools/call` — so it suppressed nothing, which is the flood it was added to prevent. Reporting is now
+de-duplicated per connection per process, from a single exit point.
+
+### Fixed — `scripts/sync-public.sh` could never complete a release (maintainer-facing)
+The ticket-ID gate ran as a pipeline assignment under `set -euo pipefail`: when every match was
+allow-listed — i.e. on a CLEAN tree — the filtering `grep` exited 1 and the script died silently, after
+wiping and re-exporting the public tree but BEFORE committing. A gate whose success path never succeeds
+gets worked around by hand, past both gates. The gate now judges the scan's status explicitly, carries a
+**self-test of its own success and failure paths on every run**, matches ids in FILE NAMES as well as file
+contents (a test named after a ticket was invisible to a content scan), and no longer excuses `BY`/`SA`/`NC`/`ND`
+as prefixes — those are the shape of a real two-letter tracker key, and the licence spelling they were
+added for is handled by the pattern's look-behind instead.
+
 ## [0.3.3] - 2026-07-09
 
 ### Fixed — `read_query` closes the WHERE/ORDER-BY oracle on masked columns (PR-001)

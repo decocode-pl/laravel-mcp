@@ -231,3 +231,192 @@ it('honours per-table masking when scanning a fragment', function () {
     expect($masker->firstMaskedIdentifier('name = 1', 'tracks'))->toBeNull();
     expect($masker->firstMaskedIdentifier('name = 1'))->toBeNull();   // no table context
 });
+
+// ---- Filterability, split from visibility (0.3.4) -------------------------
+
+it('keeps a filterable column fully masked in output — filterability is not exposure', function () {
+    $masker = filterableMasker();
+
+    expect($masker->shouldMask('voucher_code', 'gift_card_items'))->toBeTrue();
+    expect($masker->maskValue('voucher_code', 'a1b2c3d4e5', 'gift_card_items'))->toBe('[masked]');
+    expect($masker->maskRow(['id' => 1, 'voucher_code' => 'a1b2c3d4e5'], 'gift_card_items'))
+        ->toBe(['id' => 1, 'voucher_code' => '[masked]']);
+});
+
+it('grants filterability only for the listed table, and never without table context', function () {
+    $masker = filterableMasker();
+
+    expect($masker->isFilterable('voucher_code', 'gift_card_items'))->toBeTrue();
+    expect($masker->isFilterable('voucher_code', 'invoices'))->toBeFalse();
+    // No table context → never granted: the rules are table-qualified and guessing
+    // would be a guess in the unsafe direction.
+    expect($masker->isFilterable('voucher_code'))->toBeFalse();
+    // Deny-by-default: an unlisted masked column is not filterable anywhere.
+    expect($masker->isFilterable('pesel', 'gift_card_items'))->toBeFalse();
+});
+
+it('exempts a filterable column from the identifier scan only when asked to', function () {
+    $masker = filterableMasker();
+
+    // Default (every pre-0.3.4 caller): the blanket refusal is unchanged, so a tool
+    // that was never taught to shape-check its predicate cannot inherit the relaxation.
+    expect($masker->firstMaskedIdentifier("voucher_code = ''", 'gift_card_items'))->toBe('voucher_code');
+
+    // Opted in: the filterable column is skipped, others are still reported.
+    expect($masker->firstMaskedIdentifier("voucher_code = ''", 'gift_card_items', allowFilterable: true))
+        ->toBeNull();
+    expect($masker->firstMaskedIdentifier("voucher_code = '' AND pesel = ''", 'gift_card_items', allowFilterable: true))
+        ->toBe('pesel');
+    // Filterable in `gift_card_items` only — counting another table still refuses it.
+    expect($masker->firstMaskedIdentifier("voucher_code = ''", 'invoices', allowFilterable: true))
+        ->toBe('voucher_code');
+});
+
+it('reports every masked identifier in a fragment, not just the first', function () {
+    $masker = filterableMasker();
+
+    expect($masker->maskedIdentifiers("voucher_code = '' AND id = 1 AND pesel IS NULL", 'gift_card_items'))
+        ->toBe(['voucher_code', 'pesel']);
+    expect($masker->maskedIdentifiers('id = 1', 'gift_card_items'))->toBe([]);
+    expect($masker->maskedIdentifiers(''))->toBe([]);
+});
+
+// ---- `fingerprint` partial masker (0.3.4) --------------------------------
+
+it('fingerprints a masked value so duplicates are visible without revealing it', function () {
+    config()->set('app.key', 'base64:'.base64_encode(str_repeat('a', 32)));
+    $masker = fingerprintMasker();
+
+    $first = $masker->maskValue('voucher_code', 'a1b2c3d4e5');
+    $second = $masker->maskValue('voucher_code', 'a1b2c3d4e5');
+    $other = $masker->maskValue('voucher_code', 'ffffffffff');
+
+    // Deterministic → two rows carrying the same code read as the same fingerprint.
+    // This is the whole diagnostic capability: "one card issued two identical codes".
+    expect($first)->toBe($second);
+    expect($first)->not->toBe($other);
+
+    // The value itself never appears, and the output is a short opaque token.
+    expect($first)->toMatch('/^\[fp:[0-9a-f]{12}\]$/');
+    expect($first)->not->toContain('a1b2c3d4e5');
+});
+
+it('keys the fingerprint to the app so it cannot be confirmed offline or correlated across deployments', function () {
+    config()->set('app.key', 'base64:'.base64_encode(str_repeat('a', 32)));
+    $before = fingerprintMasker()->maskValue('voucher_code', 'a1b2c3d4e5');
+
+    // A different APP_KEY (another deployment) → a different fingerprint for the same
+    // value, so fingerprints from two projects cannot be cross-referenced.
+    config()->set('app.key', 'base64:'.base64_encode(str_repeat('b', 32)));
+    $after = fingerprintMasker()->maskValue('voucher_code', 'a1b2c3d4e5');
+
+    expect($after)->not->toBe($before);
+});
+
+it('falls back to the placeholder when there is no key strong enough to fingerprint with', function (mixed $key) {
+    // A 48-bit fingerprint is only unguessable while the KEY is. With no key — or a
+    // short/placeholder one an attacker can brute-force — the key itself becomes the
+    // weak link and a low-entropy column could be dictionary-attacked offline. So the
+    // floor is real key material, not merely "non-empty", and it is measured on the
+    // DECODED key so `base64:` padding cannot fake the length.
+    config()->set('app.key', $key);
+
+    expect(fingerprintMasker()->maskValue('voucher_code', 'a1b2c3d4e5'))->toBe('[masked]');
+})->with([
+    'missing' => [''],
+    'short raw' => ['short'],
+    'empty base64' => ['base64:'],
+    'short base64' => ['base64:'.base64_encode('0123456789')],   // 10 bytes decoded
+]);
+
+it('fingerprints once the decoded key carries enough material', function () {
+    config()->set('app.key', 'base64:'.base64_encode(str_repeat('k', 16)));
+
+    expect(fingerprintMasker()->maskValue('voucher_code', 'a1b2c3d4e5'))
+        ->toMatch('/^\[fp:[0-9a-f]{12}\]$/');
+});
+
+it('reports which partial masker a column uses, for the audit to surface', function () {
+    $masker = fingerprintMasker();
+
+    expect($masker->partialMasker('voucher_code'))->toBe('fingerprint');
+    expect($masker->partialMasker('VOUCHER_CODE'))->toBe('fingerprint');   // case-insensitive
+    expect($masker->partialMasker('id'))->toBeNull();
+});
+
+it('refuses to grant filterability from a wildcard table key', function () {
+    // A `'*'` key would make a credential-shaped column filterable in EVERY table,
+    // including ones nobody reviewed — the one misconfiguration here with catastrophic
+    // reach, and it has no legitimate use. Dropped rather than honoured, and reported
+    // so the drop is never silent. Column-side globs stay allowed.
+    $masker = new ColumnMasker(
+        patterns: ['voucher_code', 'pin_code'],
+        allowlist: [], partial: [], placeholder: '[masked]', scrubJson: false,
+        filterable: ['*' => ['voucher_code'], 'gift_*' => ['voucher_code'], 'gift_card_items' => ['pin_*']],
+    );
+
+    expect($masker->isFilterable('voucher_code', 'gift_card_items'))->toBeFalse();
+    expect($masker->isFilterable('voucher_code', 'anything'))->toBeFalse();
+    // Exact table key + globbed column is honoured.
+    expect($masker->isFilterable('pin_code', 'gift_card_items'))->toBeTrue();
+    expect($masker->ignoredFilterableTableKeys())->toBe(['*', 'gift_*']);
+});
+
+it('fingerprints a nested JSON key too, keeping the placeholder for other PII', function () {
+    config()->set('app.key', 'base64:'.base64_encode(str_repeat('a', 32)));
+
+    $masker = new ColumnMasker(
+        patterns: ['voucher_code', 'pesel'],
+        allowlist: [],
+        partial: ['voucher_code' => 'fingerprint'],
+        placeholder: '[masked]',
+        scrubJson: true,
+    );
+
+    $row = $masker->maskRow([
+        'payload' => json_encode(['voucher_code' => 'a1b2c3d4e5', 'pesel' => '44051401359']),
+    ]);
+    $decoded = json_decode($row['payload'], true);
+
+    expect($decoded['voucher_code'])->toMatch('/^\[fp:[0-9a-f]{12}\]$/');
+    expect($decoded['pesel'])->toBe('[masked]');
+});
+
+it('reads filterable rules from config', function () {
+    config()->set('mcp.masking', [
+        'patterns' => ['voucher_code'],
+        'allowlist' => [],
+        'partial' => [],
+        'placeholder' => '[masked]',
+        'scrub_json' => false,
+        'filterable' => ['gift_card_items' => ['voucher_code']],
+    ]);
+
+    $masker = ColumnMasker::fromConfig();
+
+    expect($masker->isFilterable('voucher_code', 'gift_card_items'))->toBeTrue();
+    expect($masker->isFilterable('voucher_code', 'invoices'))->toBeFalse();
+    expect($masker->shouldMask('voucher_code', 'gift_card_items'))->toBeTrue();
+});
+
+function filterableMasker(): ColumnMasker
+{
+    return new ColumnMasker(
+        patterns: ['voucher_code', 'pesel'],
+        allowlist: [],
+        partial: [],
+        placeholder: '[masked]',
+        scrubJson: false,
+        filterable: ['gift_card_items' => ['voucher_code']],
+    );
+}
+
+function fingerprintMasker(): ColumnMasker
+{
+    return new ColumnMasker(
+        patterns: ['voucher_code'],
+        allowlist: [],
+        partial: ['voucher_code' => 'fingerprint'],
+        placeholder: '[masked]',
+    );
+}

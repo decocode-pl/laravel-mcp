@@ -23,7 +23,9 @@ class SchemaDescribeTool extends AbstractDiagnosticTool
     protected string $name = 'schema_describe';
 
     protected string $description = 'Describe the database schema: list tables, or the columns of one table. '
-        .'Blocked tables are hidden; each column notes whether its values are masked. No row data is returned.';
+        .'Blocked tables are hidden; each column notes whether its values are masked, and whether it can be '
+        .'filtered on — freely when un-masked, and for a masked column only as an equality test in '
+        .'count_rows. No row data is returned.';
 
     public function __construct(
         private TableBlocklist $blocklist,
@@ -97,14 +99,21 @@ class SchemaDescribeTool extends AbstractDiagnosticTool
 
         $columns = array_map(function (array $column) use ($table): array {
             $name = (string) $column['name'];
+            // Table-qualified (0.3.0): the described table is known, so
+            // per-table rules are reflected in the reported mask flag.
+            $masked = $this->masker->shouldMask($name, $table);
 
             return [
                 'name' => $name,
                 'type' => (string) ($column['type'] ?? $column['type_name'] ?? ''),
                 'nullable' => (bool) ($column['nullable'] ?? false),
-                // Table-qualified (0.3.0): the described table is known, so
-                // per-table rules are reflected in the reported mask flag.
-                'masked' => $this->masker->shouldMask($name, $table),
+                'masked' => $masked,
+                // "Can I filter on this?" (0.3.4) — the question an operator actually
+                // has. True for every un-masked column, and for a masked one only where
+                // the project marked it filterable (then: equality against a known value
+                // only). Without this flag the capability would be undiscoverable — the
+                // caller would have to provoke a rejection to find out.
+                'filterable' => ! $masked || $this->masker->isFilterable($name, $table),
             ];
         }, Schema::connection($connection)->getColumns($table));
 
