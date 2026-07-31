@@ -3,6 +3,157 @@
 All notable changes to `decocode/laravel-mcp` are documented here.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.3.6] - 2026-07-31
+
+### Security — `schema_describe` did not validate its table name (SQL injection)
+`schema_describe` accepted any string as the table name and passed it to `Schema::getColumns($table)`.
+That path compiles the name into raw SQL through `Illuminate\Database\Grammar::quoteString()`, whose
+entire body is `return "'$value'";` — no escaping, no binding. A name that closes the quote is a UNION
+against `information_schema.columns`:
+
+```
+x' union select password,'t','t','t','YES','t','t','t','t' from customers #
+```
+
+compiles to valid MySQL and returns the column as `columns[].name`, reaching **any table and any column
+the read account can see** — past QueryGuard (it is not the caller's SELECT), past the blocklist (the
+crafted name matches no pattern) and past the column masker (the values arrive as schema metadata, not
+row data). The database-level SELECT-only grant bounds the impact to disclosure, not writes.
+
+- `schema_describe` now requires a bare identifier (`^[a-zA-Z0-9_]+$`) before the name touches the
+  schema query — the same check `count_rows` has always applied to its interpolated table name. The
+  gap was that this tool interpolates through a framework helper that looks safe and is not.
+- The tool also now declares its audit attempt **before** the schema query, so a database error during
+  a describe leaves a trail row; previously it left none, which made an error-based sweep here
+  invisible. A describe that SUCCEEDED already recorded the table name, so an operator can find past
+  probes with `mcp:audit:report --tool=schema_describe` (or, before this release, a raw query for a
+  `parameters.$.table` that is not a bare identifier).
+- **Present in every release with this tool, including the deployed v0.3.5** — not introduced by 0.3.6.
+
+### Fixed — a call a GUARD refused left no trace at all
+Guards refuse before the statement reaches the database, and the attempt was only declared immediately
+before execution — so a refusal recorded **nothing**. The trail therefore held every call that ran and
+none that were blocked, which inverts what it is for: where a column is not marked `masking.filterable`,
+**every** probe against it is refused, so the most suspicious traffic was the only traffic that left no
+trace. (`--outcome=rejected`, added earlier in this release, described a row nobody ever wrote.)
+- Every `QueryGuardException` now records the attempt. The statement is stored as a **SKELETON**:
+  every token that is not a known SQL keyword — identifier, literal, number, alias, qualified or
+  quoted or neither — becomes `?`. `SELECT id FROM orders WHERE code = 'a1b2c3d4e5'` is trailed as
+  `SELECT ? FROM ? WHERE ? = ?`. At refusal time nothing is known about the statement, so the row
+  keeps its SHAPE (which is what separates a probe from a diagnosis) and nothing else.
+- New `Security\TrailRedactor`, one implementation for both tools, built as an **allow-list**. That
+  is the design, not a detail: seven adversarial rounds wrote this as a deny-list first — blank the
+  quoted literals; also the digit runs; also the identifiers matching a masking glob; also the `$`
+  inside them; also the qualifier before the dot — and each round a value appeared in a spelling the
+  previous one had not enumerated. Listing what may be KEPT terminates; listing what must be removed
+  does not. The cost is real and accepted: the trail no longer carries column names. What carries
+  meaning instead is the reason code and the masking RULES, both from config.
+- A statement whose literals cannot be located is **not** stored: its length and
+  `sql_omitted: unparsable` are. That is where a value is most likely hiding somewhere unexpected.
+- The guard's reason is recorded (`refusal`) — control bytes stripped, numbers blanked, and each
+  `[…]` span kept only if it reads as a column list. One guard message quotes a back-quoted
+  identifier's CONTENT (that is why it was refused), which in a row where the statement itself was
+  withheld would have handed back exactly what the withholding was for.
+- Refusals about a masked column record it under `masked_predicate`, the same key the success path
+  uses — carried on the exception rather than parsed back out of the message. Without this,
+  `--masked-only` still answered "nobody probed that column" on every deployment where the column is
+  not filterable, which is all of them today.
+- **BREAKING (trail format): `masked_predicate` now records the config RULE, not the column token** —
+  on both paths, refusal and success. The field never held a name from the config: it held the token
+  the caller wrote, matched against a glob. With `*pesel*` among the default patterns,
+  `ORDER BY 44051401359pesel` matched, and the national id went into the trail in the one field that
+  had no redaction, beside a statement where the same digits were already blanked. A rule
+  (`orders.gift_card`, `*voucher_code*`) says the same useful thing and cannot carry caller data,
+  because it comes from the deployment's own config. Rows written before 0.3.6 still hold column
+  names; `mcp:audit:report --masked-only` reads both, and groups by whatever the row contains.
+- A refused back-quoted identifier no longer has its **content** quoted back in the error. The message
+  gives the offset and length instead — it was the only message in the package that echoed caller
+  bytes, which since this release are written to the trail.
+- **Calls refused before a guard ever ran are trailed as well** — `denied` (the identity lacked the
+  capability) and `invalid` (the arguments did not validate). Neither left a row before, so an account
+  whose grant had been revoked could sweep every tool in the package without a trace. Only field names
+  are recorded for `invalid`; they come from the tool's schema, not from the caller.
+- A refusal about a masked column records WHY as a fixed code (`not_filterable`, `shape`,
+  `boolean_context`, `comment_in_predicate`, `sort_region`, `distinct`) — four different refusals used
+  to read identically, and the difference between them is the difference between a typo and an
+  enumeration attempt.
+- `schema_describe` caps `table` at 255 characters and redacts it into the trail, as `count_rows`
+  already did — a 200 KB table name wrote a 200 KB audit row on an in-band refusal, and the trail is
+  fail-closed, so filling it stops every tool.
+- Refusals that name a TABLE — a blocked table, in either tool, whether it arrived as the `table`
+  argument or inside a `where` fragment — record the blocklist **pattern** (`mcp_*`), not the name
+  the caller typed: `mcp_<secret>` matches the shipped `mcp_*`, so the token can itself be the value.
+- That pattern goes to its **own field**, `blocked_pattern`, not to `masked_predicate`. Routing both
+  through one field was the obvious shortcut and it made the reader lie: a single blocked-table
+  refusal made `mcp:audit:report --masked-only` report "1 masked-column call", "Masked columns were
+  referenced in a WHERE" and "`mcp_*` — 0 executed, 1 refused" beneath a heading about
+  `masking.filterable`. An operator hunting a value sweep would have chased it, and a real sweep
+  would have been harder to see. `--masked-only` now means masked columns only; blocked-table
+  refusals are found with `--outcome=rejected`.
+- The projection error no longer echoes the offending item, for the same reason the back-quote error
+  stopped echoing its identifier: since refusals are trailed, quoting caller text put it in the
+  `refusal` field beside a `sql` field where it had just been redacted. The position is given instead.
+- **Operational note:** the trail is fail-closed and now records calls from identities with NO grants,
+  so the throttle in `routes/ai.php` is a condition of AVAILABILITY, not only an anti-brute-force
+  measure. Confirm it is wired.
+- `count_rows` now caps `where` at 64 KB (as `read_query` caps `sql`). The predicate guard's own
+  length limit applies *inside* the predicate check, so a fragment refused before it — or for being
+  too long — reached the trail writer at full size: a 2 MB `where` wrote a 2 MB audit row without
+  passing a single guard. The redactor truncates as well, so the bound does not rest on validation.
+
+### Added — the audit trail finally has a reader
+`mcp_audit_log` had been write-only since the first release: the package recorded every call and
+shipped no way to look at one. That is not a missing convenience. The trail is the **compensating
+control** the whole `masking.filterable` relaxation is argued on — the cap on how many values a single
+call may test is defended by "a sweep shows up as a burst in the audit", and the entire error-path work
+in 0.3.5 exists so a sweep cannot execute without a trace. None of that was a control while nobody
+could see it.
+- **`php artisan mcp:audit:report`** — what was asked of production, when, by which account and how it
+  ended. Filters: `--since` / `--until` (dates or relative expressions; a **bare date covers the whole
+  day**, since midnight-to-midnight would answer "no calls" for a day full of them), `--tool`,
+  `--account`, `--outcome` (`ok` / `rejected` / `denied` / `invalid` / `failed` / `unknown` — the two
+  middle ones are what this release added, so leaving them out of the filter list would hide exactly
+  the rows it exists to surface), `--masked-only`, `--limit`,
+  `--json`. A mistyped `--tool` / `--account` / `--outcome` is **refused**, never answered with an
+  empty report — "nothing happened" and "you mistyped the filter" must not look identical.
+- The report ends with **per-column, per-account counts for masked-column predicates** — the burst the
+  `MAX_VALUES` cap is argued on. One column, one account, many calls in a short window is a value
+  sweep, not a diagnosis.
+- Sibling of `mcp:masking:audit`, deliberately split: that one audits the masking CONFIGURATION, this
+  one the TRAFFIC against it.
+- Reads only — never writes, prunes or rotates the trail. **Operator-side:** the artisan-over-MCP
+  channel is not implemented, so no command is reachable over MCP at all. (`commands.denylist` names
+  `mcp:*` for the day it is — a stated intention, not yet an enforced control; a test now pins every
+  package command to that pattern so the requirement is not rediscovered later.) Its output carries
+  production data — see the redaction rules under "Fixed" above.
+- New migration: an index on `mcp_audit_log.created_at`. The table shipped with indexes for "which
+  account" and "which tool" but none for "when", while every question asked of a trail is
+  time-bounded. The migration is idempotent — deployments that published the package migrations, or
+  added the index by hand, are not broken by it.
+
+### Changed — success is now recorded explicitly, not as the absence of a field
+Until now a call that returned normally wrote no `outcome` at all, and only the failure paths wrote one
+(`rejected` / `failed`). A reader then had to infer "fine" from a missing field — the same shape as
+"no marker means nothing happened", which is how a truncated or foreign row reads as a success. The
+success path now writes `outcome: ok`.
+- **Backwards compatible on read:** an older row carrying no `outcome` is still reported as `ok`,
+  including under `--outcome=ok`, because for every row this package has ever written the failure
+  paths did set one.
+
+### Notes for operators
+- Deploy is `composer update decocode/laravel-mcp` followed by `php artisan migrate --force` (one
+  index). **First package update that needs a migration** — verify with `SHOW INDEX FROM mcp_audit_log`,
+  not by the report merely running: the report only requires the table, which has existed since 0.1.
+- A row that cannot be read as expected — invalid JSON, or an `outcome` / `masked_predicate` that is
+  not shaped as it should be — is shown as `[unreadable]`, counted as `unknown`, and **never** hidden
+  by a filter, including `--masked-only`: a row nobody can read is the one a filter must not conceal.
+  It is counted separately so it cannot quietly inflate a match count.
+- **Only the printed page is capped.** `--limit` bounds the rows shown; every count covers the whole
+  window, which is walked in full. An earlier build capped the scan at 5 000 newest rows and announced
+  it — honest, but a caller who wanted a burst hidden only had to bury it under cheap ordinary calls.
+- Expect the report to get busier: refused calls are now recorded, and a client that probes blindly
+  will show up as a run of `rejected` rows. That is the point.
+
 ## [0.3.5] - 2026-07-31
 
 ### Fixed — a failed query left no audit trail, which made the trail itself an oracle

@@ -127,6 +127,29 @@ class MaskedPredicateGuard
     ) {}
 
     /**
+     * The CONFIG rules behind a set of masked columns — what the audit trail may name.
+     *
+     * Lives here because both tools already hold this guard, while only one of them holds a
+     * ColumnMasker; routing through it keeps the two trails identical rather than nearly so,
+     * which is where this pair has drifted before.
+     *
+     * @param  list<string>  $columns  tokens as they appeared in the caller's SQL
+     * @return list<string>  patterns from the project config, caller data removed by construction
+     */
+    public function maskingRulesFor(array $columns, ?string $table): array
+    {
+        $rules = [];
+
+        foreach ($columns as $column) {
+            if (($rule = $this->masker->maskingRuleFor($column, $table)) !== null) {
+                $rules[] = $rule;
+            }
+        }
+
+        return array_values(array_unique($rules));
+    }
+
+    /**
      * THE entry point. Runs the full masked-column predicate policy in the one order
      * that is correct, so a caller cannot assemble the steps wrongly:
      *   1. collapse string literals (so no value can masquerade as an operator);
@@ -219,7 +242,12 @@ class MaskedPredicateGuard
         }
 
         if (($refused = $this->masker->firstMaskedIdentifier($fragment, $table, allowFilterable: true)) !== null) {
-            throw new QueryGuardException("The condition may not reference the masked column [{$refused}].");
+            throw QueryGuardException::forMaskedColumns(
+                "The condition may not reference the masked column [{$refused}].",
+                // The RULE, not the token: see QueryGuardException::$maskedRules.
+                [$this->masker->maskingRuleFor($refused, $table)],
+                'not_filterable'
+            );
         }
 
         return $this->assertSafeShapes($fragment, $table);
@@ -377,8 +405,10 @@ class MaskedPredicateGuard
         // Refuse the marker instead: the diagnostic case never needs it, and the
         // assembled statement is separately comment-checked by QueryGuard.
         if (Pcre::matches('/\/\*|--|#/', $fragment)) {
-            throw new QueryGuardException(
-                'A condition on the masked column ['.$columns[0].'] may not contain SQL comments.'
+            throw QueryGuardException::forMaskedColumns(
+                'A condition on the masked column ['.$columns[0].'] may not contain SQL comments.',
+                [$this->masker->maskingRuleFor($columns[0], $table)],
+                'comment_in_predicate'
             );
         }
 
@@ -395,18 +425,20 @@ class MaskedPredicateGuard
 
         foreach ($columns as $column) {
             if (Pcre::matches('/\b'.preg_quote($column, '/').'\b/', $scratch)) {
-                throw new QueryGuardException(
+                throw QueryGuardException::forMaskedColumns(
                     "The masked column [{$column}] may only be compared for equality against a "
                     ."literal value you already hold — `{$column} = 'value'`, `{$column} IN ('a','b')` "
                     ."or `{$column} IS [NOT] NULL`. Ranges, LIKE/REGEXP, arithmetic, casts like "
                     .'BINARY, functions and comparisons to another column are refused (they would '
                     .'let the value be searched for rather than confirmed). Quote the value — a '
-                    .'bare number would compare numerically and match on a prefix.'
+                    .'bare number would compare numerically and match on a prefix.',
+                    [$this->masker->maskingRuleFor($column, $table)],
+                    'shape'
                 );
             }
         }
 
-        $this->assertBooleanContext($scratch, $columns);
+        $this->assertBooleanContext($scratch, $columns, $table);
 
         if ($values > self::MAX_VALUES) {
             throw new QueryGuardException(
@@ -436,7 +468,7 @@ class MaskedPredicateGuard
      * @param  list<string>  $columns  named in the error, since which one offends is not
      *                                 recoverable once its term has been erased
      */
-    private function assertBooleanContext(string $scratch, array $columns): void
+    private function assertBooleanContext(string $scratch, array $columns, ?string $table): void
     {
         $offset = 0;
 
@@ -448,12 +480,14 @@ class MaskedPredicateGuard
             $rightOk = Pcre::matches('/^\s*(?:$|\)|(?:'.self::CONNECTORS.')\b)/', $right);
 
             if (! $leftOk || ! $rightOk) {
-                throw new QueryGuardException(
+                throw QueryGuardException::forMaskedColumns(
                     'A condition on a masked column ['.implode(', ', $columns).'] must stand on its '
                     .'own, joined only by AND / OR / XOR / NOT or parentheses. Something else binds to '
                     .'it — an operator, a cast or a second comparison — which changes what is being '
                     .'compared (e.g. `379 = code >> 4` is a bisection, not an equality). Parenthesise '
-                    .'the comparison if you need to combine its result with something else.'
+                    .'the comparison if you need to combine its result with something else.',
+                    array_map(fn (string $c): ?string => $this->masker->maskingRuleFor($c, $table), $columns),
+                    'boolean_context'
                 );
             }
 

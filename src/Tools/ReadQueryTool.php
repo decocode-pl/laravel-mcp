@@ -10,6 +10,7 @@ use Decocode\LaravelMcp\Security\MaskedPredicateGuard;
 use Decocode\LaravelMcp\Security\QueryGuard;
 use Decocode\LaravelMcp\Security\QueryGuardException;
 use Decocode\LaravelMcp\Security\TableBlocklist;
+use Decocode\LaravelMcp\Security\TrailRedactor;
 use Illuminate\Contracts\JsonSchema\JsonSchema;
 use Illuminate\Support\Facades\DB;
 use Laravel\Mcp\Request;
@@ -74,6 +75,26 @@ class ReadQueryTool extends AbstractDiagnosticTool
         return 'query';
     }
 
+    /**
+     * The trail for a statement a guard refused — every literal blanked, because at this
+     * point nothing is known about which columns it touched, and a refused probe is where
+     * the value is most worth protecting. See AbstractDiagnosticTool::safeStatement().
+     */
+    protected function rejectionAttempt(Request $request): array
+    {
+        $sql = $request->get('sql');
+
+        if (! is_string($sql)) {
+            return [];
+        }
+
+        // No identifier-level redaction any more: safeStatement() reduces the statement to a
+        // SKELETON built from a closed set of keywords, so an identifier cannot carry a value
+        // through it regardless of spelling. Seven rounds of the deny-list approach — each
+        // closing one spelling and missing the next — is what bought that change.
+        return self::safeStatement($sql);
+    }
+
     protected function run(Request $request): array
     {
         $validated = $request->validate([
@@ -92,6 +113,9 @@ class ReadQueryTool extends AbstractDiagnosticTool
         $sql = (string) $validated['sql'];
         $max = $this->resolveMaxRows($validated['max_rows'] ?? null);
 
+        // From here on a guard may refuse, and a refusal must leave a trail — see
+        // rejectionAttempt() below for what that trail may contain.
+
         // Validate + strip comments + enforce LIMIT first, so the checks below
         // run on comment-free SQL (a comment cannot hide a blocked table).
         $safeSql = $this->guard->sanitize($sql, $max);
@@ -101,7 +125,15 @@ class ReadQueryTool extends AbstractDiagnosticTool
 
         // Best-effort blocklist in code; the DB REVOKE is the hard layer.
         if (($blocked = $this->blocklist->firstBlockedReference($safeSql)) !== null) {
-            throw new QueryGuardException("Reference to a blocked table [{$blocked}] is not allowed.");
+            // The table name is NOT echoed into the trail. It is caller text, and a token that
+            // matched the blocklist may itself be the value (`mcp_<secret>` matches `mcp_*`) —
+            // the same shape as the projection and back-quote messages closed in rounds 6/7.
+            // The caller still gets the name; the trail gets the blocklist PATTERN, in its own
+            // field — a blocked table is not a masked column and must not be counted as one.
+            throw QueryGuardException::forBlockedTable(
+                "Reference to a blocked table [{$blocked}] is not allowed.",
+                $this->blocklist->patternFor($blocked)
+            );
         }
 
         // Table-qualified masking (0.3.0): a single-table SELECT gives maskRow the
@@ -153,7 +185,12 @@ class ReadQueryTool extends AbstractDiagnosticTool
         // records the statement but not which masked column it asked about answers the wrong
         // half of the question.
         if ($maskedPredicate !== []) {
-            $audit['masked_predicate'] = $maskedPredicate;
+            // The config RULES, not the caller's tokens — see QueryGuardException::$maskedRules
+            // for why. `redactMaskedLiterals()` above still gets the raw columns: it needs the
+            // exact spelling to locate the values it cuts out of the statement.
+            $audit['masked_predicate'] = TrailRedactor::rules(
+                $this->predicateGuard->maskingRulesFor($maskedPredicate, $table)
+            );
         }
 
         // Declared BEFORE the statement reaches the database, so a call that dies mid-flight
@@ -200,10 +237,12 @@ class ReadQueryTool extends AbstractDiagnosticTool
         // ABOUT, one value at a time, which is an argument about equality on a high-entropy
         // value and says nothing about disclosing the ordering of a whole result set.
         if (($maskedRef = $this->masker->firstMaskedIdentifier($regions['sort'], $table)) !== null) {
-            throw new QueryGuardException(
+            throw QueryGuardException::forMaskedColumns(
                 "An ORDER BY / GROUP BY / HAVING clause may not reference the masked column "
                 ."[{$maskedRef}] (it would order or group the rows by the hidden value). Sort or "
-                .'group by non-masked columns (id, status, timestamps).'
+                .'group by non-masked columns (id, status, timestamps).',
+                [$this->masker->maskingRuleFor($maskedRef, $table)],
+                'sort_region'
             );
         }
 
@@ -248,10 +287,12 @@ class ReadQueryTool extends AbstractDiagnosticTool
             }
 
             if (($maskedRef = $this->masker->firstMaskedIdentifier($distinctProjection, $table)) !== null) {
-                throw new QueryGuardException(
+                throw QueryGuardException::forMaskedColumns(
                     "SELECT DISTINCT on the masked column [{$maskedRef}] is not allowed "
                     .'(row_count would reveal how many distinct values it has). Remove DISTINCT '
-                    .'or select a non-masked column.'
+                    .'or select a non-masked column.',
+                    [$this->masker->maskingRuleFor($maskedRef, $table)],
+                    'distinct'
                 );
             }
         }

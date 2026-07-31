@@ -117,13 +117,13 @@ class ColumnMasker
         // known, an explicit per-table decision wins over the global layers.
         if ($table !== null) {
             // A per-table un-mask can expose a globally-masked column in one table.
-            if ($this->matchesTableRules($this->tableAllowlist, $table, $column)) {
+            if ($this->matchedTableRule($this->tableAllowlist, $table, $column) !== null) {
                 return false;
             }
 
             // A per-table pattern masks a column the global patterns miss
             // (a bare `name` in a person table, `old`/`new` in a revisions table).
-            if ($this->matchesTableRules($this->tablePatterns, $table, $column)) {
+            if ($this->matchedTableRule($this->tablePatterns, $table, $column) !== null) {
                 return true;
             }
         }
@@ -139,6 +139,54 @@ class ColumnMasker
         }
 
         return false;
+    }
+
+    /**
+     * The CONFIGURED rule that made this column masked — a pattern from the project's
+     * config, never the caller's own text.
+     *
+     * Exists because `maskedIdentifiers()` returns tokens lifted out of the caller's SQL,
+     * and anything matching a glob counts: `masking.patterns` ships `*voucher_code*`, so
+     * `a1b2c3d4e5voucher_code` matches and IS the value the guard was protecting. Naming
+     * that token anywhere durable — an audit row, a refusal message — writes the value out
+     * the side, past every redaction applied to the statement itself. Naming the RULE says
+     * the same useful thing ("a voucher-code column was referenced") and cannot carry data,
+     * because the rule came from the deployment's config file.
+     *
+     * Returns null when nothing matches, which for a column already known to be masked
+     * means the decision came from a table-scoped rule this method could not attribute —
+     * callers treat null as "do not name it".
+     */
+    public function maskingRuleFor(string $column, ?string $table = null): ?string
+    {
+        $column = strtolower($column);
+        $table = $table !== null ? strtolower($table) : null;
+
+        // Same precedence as shouldMask(), INCLUDING its two un-masking exits. Skipping them
+        // would make this a second reader of the same precedence that disagreed with the
+        // first — the drift this package produces serially. Today every caller passes a
+        // column already known to be masked, so the disagreement is invisible; the method is
+        // public with a defaulted `$table`, so "today" is not an argument.
+        if ($table !== null && $this->matchedTableRule($this->tableAllowlist, $table, $column) !== null) {
+            return null;
+        }
+
+        // Per-table rules are the more specific answer when there is one.
+        if ($table !== null && ($rule = $this->matchedTableRule($this->tablePatterns, $table, $column)) !== null) {
+            return $rule;
+        }
+
+        if (in_array($column, $this->allowlist, true)) {
+            return null;
+        }
+
+        foreach ($this->patterns as $pattern) {
+            if (PatternMatcher::matches(strtolower((string) $pattern), $column)) {
+                return (string) $pattern;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -161,11 +209,11 @@ class ColumnMasker
             return false;
         }
 
-        return $this->matchesTableRules(
+        return $this->matchedTableRule(
             $this->explicitlyTabledFilterableRules(),
             strtolower($table),
             strtolower($column)
-        );
+        ) !== null;
     }
 
     /**
@@ -366,7 +414,7 @@ class ColumnMasker
      *
      * @param  array<string,list<string>>  $rules
      */
-    private function matchesTableRules(array $rules, string $table, string $column): bool
+    private function matchedTableRule(array $rules, string $table, string $column): ?string
     {
         foreach ($rules as $tablePattern => $columnPatterns) {
             if (! PatternMatcher::matches(strtolower((string) $tablePattern), $table)) {
@@ -375,12 +423,16 @@ class ColumnMasker
 
             foreach ((array) $columnPatterns as $columnPattern) {
                 if (PatternMatcher::matches(strtolower((string) $columnPattern), $column)) {
-                    return true;
+                    // Returns WHICH rule matched, not merely that one did. The callers that
+                    // only need a yes/no compare against null; `maskingRuleFor()` needs the
+                    // name. It used to walk this map a second time to get it, which made two
+                    // readers of one precedence — the drift this class keeps paying for.
+                    return "{$tablePattern}.{$columnPattern}";
                 }
             }
         }
 
-        return false;
+        return null;
     }
 
     private function scrubber(): JsonScrubber

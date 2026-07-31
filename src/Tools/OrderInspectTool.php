@@ -80,7 +80,8 @@ class OrderInspectTool extends AbstractDiagnosticTool
         if ($table === '' || $this->blocklist->isBlocked($table)) {
             return [
                 'payload' => ['error' => 'order.inspect is not configured for a readable table.'],
-                'audit_params' => ['order_id' => $id, 'misconfigured' => true],
+                // See SchemaDescribeTool: an in-band refusal must not be trailed as a success.
+                'audit_params' => ['order_id' => $id, 'misconfigured' => true, 'outcome' => 'rejected'],
             ];
         }
 

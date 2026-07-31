@@ -241,6 +241,94 @@ Mcp::web('/mcp/diagnostics', DiagnosticsServer::class)
     ->middleware(['auth:mcp', 'mcp.ip-allowlist', 'throttle:'.config('mcp.http.throttle')]);
 ```
 
+## Reading the audit trail
+
+Every call lands in `mcp_audit_log` on the control-plane connection — the ones that ran, the ones the
+database rejected, and (since 0.3.6) the ones a **guard refused before they reached the database**.
+`mcp:audit:report` is how you read it. This is not a convenience: the trail is the **compensating
+control** the `masking.filterable` relaxation is argued on. The cap on how many values one call may
+test is defended by "a sweep would show up as a burst in the audit" — which is only true if somebody
+looks, and only useful if the refused attempts are in there too. They are the ones that matter most:
+where a column is *not* marked filterable, every probe against it is refused, so before 0.3.6 the
+most suspicious traffic was the only traffic that left no trace.
+
+```bash
+php artisan mcp:audit:report                          # last 7 days
+php artisan mcp:audit:report --since="-2 hours"       # around an incident
+php artisan mcp:audit:report --masked-only            # only calls that filtered on a masked column
+php artisan mcp:audit:report --tool=read_query --outcome=rejected
+php artisan mcp:audit:report --since=2026-07-01 --json | jq .masked_column_activity
+```
+
+The report ends with per-column counts for masked-column predicates, split by account and by outcome —
+**executed** (the project marked the column `masking.filterable`, so the call was answered) versus
+**refused** (it did not, and a guard stopped the call). The shape to look for is **one column, one
+account, many calls in a short window**: that is a value sweep, not a diagnosis. Refusals in that shape
+mean someone kept hitting a wall; executions in that shape mean they were being answered. `--outcome`
+takes `ok`, `rejected` (a guard refused the call), `denied` (the identity lacks the capability),
+`invalid` (the arguments never got as far as a guard), `failed` (the database refused) or `unknown`
+(the row cannot be read as expected — never hidden by a filter, whatever you pass). `denied` is the
+one to reach for after a grant is revoked: it is how an identity sweeping tools it may not use looks.
+
+Counts cover the **whole window**, not the printed page: `--limit` caps the rows shown, never what was
+counted, so a sweep that falls off page one still appears in the per-column totals.
+
+It reads only, and it is an **operator-side** command: the artisan-over-MCP channel is not implemented,
+so no command can be invoked over MCP at all. (`config('mcp.commands.denylist')` names `mcp:*` for the
+day it is — that entry is a stated intention, not yet an enforced control.) **Its output carries
+production data:** a statement that ran is stored with the literals compared against masked columns cut
+out, and everything else is verbatim SQL; one a guard refused is stored as a skeleton (see below).
+The `table` argument is an exception on both paths — it is recorded close to what the caller wrote
+(bounded, control bytes removed, runs of three or more digits blanked, so `orders_2024` reads as
+`orders_#`), because a trail that cannot say which table was asked about answers nothing.
+
+Straight SQL, if you would rather not go through artisan:
+
+```sql
+-- What ran in the last hour, newest first.
+SELECT id, created_at, account_id, name, row_count, parameters
+FROM mcp_audit_log
+WHERE created_at >= NOW() - INTERVAL 1 HOUR
+ORDER BY id DESC;
+
+-- Masked-column predicates per account — the burst check (MySQL 5.7+/8).
+-- Reads the FIRST masked column of each call; a predicate touching two of them is
+-- counted under one. `mcp:audit:report --masked-only` counts every column separately.
+SELECT account_id,
+       JSON_UNQUOTE(JSON_EXTRACT(parameters, '$.masked_predicate[0]')) AS masked_column,
+       COUNT(*) AS calls,
+       MIN(created_at) AS first_seen,
+       MAX(created_at) AS last_seen
+FROM mcp_audit_log
+WHERE JSON_EXTRACT(parameters, '$.masked_predicate') IS NOT NULL
+  AND created_at >= NOW() - INTERVAL 7 DAY
+GROUP BY account_id, masked_column
+ORDER BY calls DESC;
+```
+
+Two things to know when reading rows by hand:
+
+- A call that returned normally records `"outcome":"ok"` — but rows written **before 0.3.6** recorded
+  nothing at all on success, so on an older trail the absence of `outcome` means the same thing.
+- A **refused** row carries `refusal` (a reason code plus the config rules involved) and its statement
+  under `sql` as a **skeleton**: `SELECT id FROM orders WHERE code = 'a1b2c3d4e5'` is stored as
+  `SELECT ? FROM ? WHERE ? = ?`. Everything that is not a known SQL keyword becomes `?` — identifiers,
+  literals, numbers, aliases alike. Nothing is known about a refused call at the time it is logged, so
+  the row keeps the shape of the attempt and nothing else. Expect to lose names you *wanted* to see;
+  that is the trade, and it is what makes "no value can be in this field" a statement rather than a hope.
+- A refusal about a masked column also records `masked_predicate`, so `--masked-only` covers refused
+  probes and not only the calls that ran. Since 0.3.6 that field holds the **config rule** that made
+  the column masked (`orders.gift_card`, `*voucher_code*`) rather than the token from the query — a
+  token that matched `*voucher_code*` may itself BE a voucher code. Rows written earlier hold column
+  names; both read fine.
+- A refusal about a **blocked table** records `blocked_pattern` instead — the blocklist entry
+  (`mcp_*`), for the same reason and never the name the caller typed. It is a separate field on
+  purpose: `--masked-only` answers "who went after a masked column", and a blocked-table refusal is
+  not that. Find those with `--outcome=rejected`; the pattern is shown in the arguments column.
+
+The trail is append-only and the package never prunes it. Retention is the deployment's call (it holds
+production SQL); `created_at` is indexed, so a date-bounded `DELETE` is cheap.
+
 ## Authorization & exposure
 
 Tools resolve the calling identity through a dedicated **`mcp` auth guard** (Passport driver over

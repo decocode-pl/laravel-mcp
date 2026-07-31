@@ -11,6 +11,7 @@ use Decocode\LaravelMcp\Tools\CountRowsTool;
 use Decocode\LaravelMcp\Tools\OrderInspectTool;
 use Decocode\LaravelMcp\Tools\ReadQueryTool;
 use Decocode\LaravelMcp\Tools\SchemaDescribeTool;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Laravel\Mcp\Request;
@@ -312,6 +313,10 @@ it('read_query records a fail-closed audit row', function () {
     $audit = DB::connection('mcp_ctl')->table('mcp_audit_log')->where('name', 'read_query')->first();
     expect($audit)->not->toBeNull();
     expect($audit->channel)->toBe('query');
+
+    // 0.3.6: success is recorded explicitly, not as the absence of an outcome — the
+    // reader (`mcp:audit:report`) must never have to infer "fine" from a missing field.
+    expect(json_decode((string) $audit->parameters, true)['outcome'])->toBe('ok');
 });
 
 it('read_query reports a DB error without leaking a WHERE literal (0.3.2 DX)', function () {
@@ -536,7 +541,9 @@ it('count_rows records which masked columns a predicate touched', function () {
     $entry = DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first();
     $params = json_decode((string) $entry->parameters, true);
 
-    expect($params['masked_predicate'])->toBe(['voucher_code']);
+    // Since 0.3.6 this field holds the config RULE that made the column masked, not the
+    // caller's token — a token matching `*voucher_code*` may BE a voucher code.
+    expect($params['masked_predicate'])->toBe(['gift_card_items.voucher_code']);
 
     // The VALUE is stripped before the trail is written — a filterable column is
     // credential-shaped, and the audit table is persistent, so keeping the plaintext
@@ -864,7 +871,9 @@ it('read_query redacts a repeated value everywhere in the trail, not just in WHE
     );
 
     expect($params['sql'])->not->toContain('a1b2c3d4e5');
-    expect($params['masked_predicate'])->toBe(['voucher_code']);
+    // Since 0.3.6 this field holds the config RULE that made the column masked, not the
+    // caller's token — a token matching `*voucher_code*` may BE a voucher code.
+    expect($params['masked_predicate'])->toBe(['gift_card_items.voucher_code']);
 });
 
 it('leaves an audit trail when the statement reaches the database and fails', function (string $tool) {
@@ -900,11 +909,345 @@ it('leaves an audit trail when the statement reaches the database and fails', fu
 
     $params = json_decode((string) $entry->parameters, true);
     expect($params['outcome'])->toBe('failed');
-    expect($params['masked_predicate'])->toBe(['voucher_code']);
+    // Since 0.3.6 this field holds the config RULE that made the column masked, not the
+    // caller's token — a token matching `*voucher_code*` may BE a voucher code.
+    expect($params['masked_predicate'])->toBe(['gift_card_items.voucher_code']);
 
     // …and the value is still redacted on the failure path.
     expect((string) $entry->parameters)->not->toContain('a1b2c3d4e5');
 })->with(['read_query', 'count_rows']);
+
+it('the trail fallback records a reason code, never a masked-column message that names the caller token', function () {
+    test()->actingAs(readAccount(), 'mcp');
+
+    // PR-001 hardening, tested on the WRITER, not on the invariant that today makes this path
+    // unreachable. A fixture tool throws forMaskedColumns() with NO attributable rule — the
+    // state `maskingRuleFor() <=> shouldMask()` forbids — and its message names the caller
+    // token in `[...]`, exactly as the real guard messages do. The writer must fall to the
+    // reason CODE, not hand that message to `reason()` (a deny-list that would pass a bare
+    // identifier straight through to a durable audit row).
+    $token = 'a1b2c3d4e5voucher_code';
+
+    $tool = new class($token) extends \Decocode\LaravelMcp\Tools\AbstractDiagnosticTool
+    {
+        protected string $name = 'fixture_probe';
+
+        public function __construct(private string $token) {}
+
+        protected function capability(): string
+        {
+            return \Decocode\LaravelMcp\Capabilities\Capability::READ;
+        }
+
+        protected function channel(): string
+        {
+            return 'query';
+        }
+
+        protected function run(\Laravel\Mcp\Request $request): array
+        {
+            throw \Decocode\LaravelMcp\Security\QueryGuardException::forMaskedColumns(
+                "The condition may not reference the masked column [{$this->token}].",
+                [], // the impossible-today empty rule set PR-001 is about
+                'not_filterable'
+            );
+        }
+    };
+
+    $response = callTool($tool, ['sql' => "SELECT id FROM t WHERE {$token} = 1"]);
+
+    expect($response->isError())->toBeTrue();
+
+    $entry = DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first();
+    $params = json_decode((string) $entry->parameters, true);
+
+    expect($params['outcome'])->toBe('rejected')
+        ->and($params['refusal'])->toBe('not_filterable')
+        ->and((string) $entry->parameters)->not->toContain($token);
+});
+
+it('records a trail when a GUARD refuses, with every literal blanked', function (string $tool, bool $quoted) {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // 0.3.6. A guard refuses before anything reaches the database, so recordAttempt() has
+    // not run — and until now that meant no row at all. The reader offered `--outcome=rejected`
+    // over a view nobody ever wrote, so "did anyone probe a masked column" answered zero.
+    // That is the WORST case to miss: where `masking.filterable` is empty (all five
+    // deployments today), every probe on a masked column lands exactly here.
+    $before = DB::connection('mcp_ctl')->table('mcp_audit_log')->count();
+
+    // Both spellings of "a value": quoted, and bare. The bare one is the case the first
+    // version of this path missed entirely — SqlQuoteScanner only sees inside quotes.
+    $probe = $quoted ? "'a1b2c3d4e5'" : '98765432109876';
+    $needle = trim($probe, "'");
+
+    $response = $tool === 'read_query'
+        ? callTool(app(ReadQueryTool::class), [
+            'sql' => "SELECT id FROM gift_card_items WHERE voucher_code LIKE {$probe}",
+        ])
+        : callTool(app(CountRowsTool::class), [
+            'table' => 'gift_card_items',
+            'where' => "voucher_code LIKE {$probe}",
+        ]);
+
+    expect($response->isError())->toBeTrue();
+    expect(DB::connection('mcp_ctl')->table('mcp_audit_log')->count())->toBe($before + 1);
+
+    $entry = DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first();
+    $params = json_decode((string) $entry->parameters, true);
+
+    expect($params['outcome'])->toBe('rejected');
+    expect($params['refusal'])->toBeString()->not->toBe('');
+
+    // The whole point of blanking rather than redacting by column name: at refusal time
+    // nothing is known about which columns the statement touched, so the value a probe
+    // was testing must never reach the trail.
+    expect((string) $entry->parameters)->not->toContain($needle);
+
+    // …while the SHAPE survives, which is what makes the row worth having: since round 7 the
+    // statement is stored as a SKELETON built from a closed keyword set, so the row says what
+    // KIND of query was attempted without naming anything the caller wrote.
+    expect($params[$tool === 'read_query' ? 'sql' : 'where'])->toContain('?');
+
+    // And the refused column is recorded under the same key the success path uses, so
+    // `--masked-only` answers "who went after this column" across both.
+    // Since 0.3.6 this field holds the config RULE that made the column masked, not the
+    // caller's token — a token matching `*voucher_code*` may BE a voucher code.
+    expect($params['masked_predicate'])->toBe(['gift_card_items.voucher_code']);
+})->with(['read_query', 'count_rows'])->with([
+    'quoted value' => true,
+    'bare numeric value' => false,
+]);
+
+it('redacts identifiers in one pass, without rewriting its own output', function () {
+    config()->set('mcp.masking.patterns', ['*voucher_code*']);
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // TWO masked tokens, and the text substituted for the first one CONTAINS the second:
+    // `[masked:*voucher_code*]`. Replacing in a loop fed that back to the next iteration and
+    // produced `[masked:*[masked:*voucher_code*]*]` — nesting is the visible symptom; the rule
+    // it breaks is that a redactor must read its input once.
+    callTool(app(ReadQueryTool::class), [
+        'sql' => 'SELECT id FROM gift_card_items ORDER BY a1b2c3d4e5voucher_code, voucher_code',
+    ]);
+
+    $params = json_decode(
+        (string) DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first()->parameters,
+        true
+    );
+
+    expect($params['sql'])->not->toContain('a1b2c3d4e5');
+
+    // Back-quoted too: the substitution is not a plain identifier, so leaving the back-ticks
+    // around it made SqlQuoteScanner refuse the redactor's OWN output and the row degraded to
+    // `sql_omitted` for a statement that had parsed fine (round 6).
+    callTool(app(ReadQueryTool::class), [
+        'sql' => 'SELECT id FROM gift_card_items ORDER BY `a1b2c3d4e5voucher_code`',
+    ]);
+
+    $backquoted = json_decode(
+        (string) DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first()->parameters,
+        true
+    );
+
+    expect($backquoted)->toHaveKey('sql')
+        ->and($backquoted['sql'])->not->toContain('a1b2c3d4e5');
+});
+
+it('names the blocklist PATTERN in the trail, never the table the caller typed', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    Schema::connection('mcp_ro')->create('mcp_a1b2c3d4e5secret', fn ($t) => $t->integer('id'));
+
+    // `mcp_*` is shipped in the blocklist, so a table whose NAME is the secret matches it —
+    // and the refusal message quoting that name put it in the trail's `refusal` field, right
+    // beside a `sql` field that had just been reduced to a skeleton (round 7).
+    callTool(app(ReadQueryTool::class), ['sql' => 'SELECT id FROM mcp_a1b2c3d4e5secret']);
+
+    $params = json_decode(
+        (string) DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first()->parameters,
+        true
+    );
+
+    expect(json_encode($params))->not->toContain('a1b2c3d4e5')
+        ->and($params['blocked_pattern'])->toBe('mcp_*')
+        ->and($params)->not->toHaveKey('masked_predicate')
+        ->and($params['refusal'])->toContain('blocked_table');
+});
+
+it('names the blocklist pattern for count_rows too, including from the WHERE', function () {
+    test()->actingAs(readAccount(), 'mcp');
+
+    // The SECOND blocklist site in this tool. The round that closed the message above fixed
+    // count_rows' `isBlocked($table)` check and left this one — the scan of the ASSEMBLED
+    // statement — throwing the token back. Measured on that state: `where` reached the trail
+    // as the skeleton `? IS NULL` while the same token stood verbatim in `refusal`, one field
+    // over, which is exactly the disclosure the skeleton was introduced to make impossible.
+    //
+    // Driven through `where` rather than `table` on purpose: the table argument is vetted as a
+    // bare identifier long before this line, so the only way in is an identifier the caller
+    // writes into the predicate — the path the earlier fix could not have covered.
+    //
+    // The name must miss the MASKING globs while hitting the blocklist: the predicate guard
+    // runs first, and a token containing `secret` is refused there as a masked column, which
+    // is a different refusal that never reaches the line under test. The first draft of this
+    // test did exactly that and passed for the wrong reason.
+    callTool(app(CountRowsTool::class), [
+        'table' => 'customers',
+        'where' => 'mcp_a1b2c3d4e5voucher IS NULL',
+    ]);
+
+    $params = json_decode(
+        (string) DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first()->parameters,
+        true
+    );
+
+    expect(json_encode($params))->not->toContain('a1b2c3d4e5')
+        ->and($params['where'])->toBe('? IS NULL')
+        ->and($params['blocked_pattern'])->toBe('mcp_*')
+        ->and($params['refusal'])->toContain('blocked_table');
+});
+
+it('does not count a blocked-table refusal as a masked-column probe', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    Schema::connection('mcp_ro')->create('mcp_a1b2c3d4e5voucher', fn ($t) => $t->integer('id'));
+
+    // Both refusals name a config PATTERN and both used to travel in `masked_predicate`,
+    // because that was the field that already existed. Measured on that state, one blocked
+    // TABLE refusal made `--masked-only` announce "1 masked-column call", "Masked columns
+    // were referenced in a WHERE" and "`mcp_*` — 0 executed, 1 refused" under a heading
+    // about `masking.filterable` — four sentences, none of them true of that row.
+    callTool(app(CountRowsTool::class), ['table' => 'mcp_a1b2c3d4e5voucher']);
+    callTool(app(ReadQueryTool::class), ['sql' => 'SELECT id FROM mcp_a1b2c3d4e5voucher']);
+    callTool(app(CountRowsTool::class), ['table' => 'customers', 'where' => "email = 'x@example.com'"]);
+
+    Artisan::call('mcp:audit:report', ['--masked-only' => true, '--since' => '-1 hour', '--json' => true]);
+    $report = json_decode(Artisan::output(), true);
+
+    // The masked-column probe is the ONLY row that answers "who went after a masked column".
+    expect($report['matched'])->toBe(1)
+        ->and($report['entries'][0]['masked_columns'])->toBe(['*email*']);
+
+    // The blocked-table refusals are still recorded and still findable — by outcome, with the
+    // pattern in plain sight. Dropped from one filter, not from the trail.
+    Artisan::call('mcp:audit:report', ['--outcome' => 'rejected', '--since' => '-1 hour', '--json' => true]);
+    $rejected = json_decode(Artisan::output(), true);
+
+    expect($rejected['matched'])->toBe(3)
+        ->and(json_encode($rejected))->toContain('blocked_pattern');
+});
+
+it('trails a call denied for lack of capability, and one with invalid arguments', function () {
+    // Neither used to leave a row. An account whose grant was revoked could sweep every tool
+    // in the package invisibly — the same "who is probing" question this release answers for
+    // guards, one layer up.
+    $account = McpServiceAccount::create(['name' => 'no-grants']);
+    test()->actingAs($account, 'mcp');
+
+    callTool(app(ReadQueryTool::class), ['sql' => 'SELECT id FROM customers']);
+
+    $denied = json_decode(
+        (string) DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first()->parameters,
+        true
+    );
+
+    expect($denied['outcome'])->toBe('denied')
+        ->and($denied['tool'])->toBe('read_query');
+
+    test()->actingAs(readAccount(), 'mcp');
+    callTool(app(ReadQueryTool::class), []);   // no `sql` at all
+
+    $invalid = json_decode(
+        (string) DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first()->parameters,
+        true
+    );
+
+    expect($invalid['outcome'])->toBe('invalid')
+        ->and($invalid['invalid_fields'])->toContain('sql');
+});
+
+it('trails an in-band refusal as rejected, not as a successful call', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    Schema::connection('mcp_ro')->create('sessions', fn ($t) => $t->integer('id'));
+
+    // schema_describe and order_inspect refuse IN BAND — an error payload, not an exception —
+    // so the success path writes their trail row. Since 0.3.6 that path stamps `outcome: ok`,
+    // which turned probing a blocked table into a recorded success and made it invisible to
+    // `--outcome=rejected`. Two of the four tools answer this way.
+    callTool(app(SchemaDescribeTool::class), ['table' => 'sessions']);
+
+    $params = json_decode(
+        (string) DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first()->parameters,
+        true
+    );
+
+    expect($params['blocked'])->toBeTrue()
+        ->and($params['outcome'])->toBe('rejected');
+});
+
+it('does not let a value ride into the trail disguised as a column name', function (string $value) {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // `masking.patterns` ships globs like `*pesel*`, and `masked_predicate` records the token
+    // the CALLER wrote — so a national id with the pattern appended matches, and the field
+    // that names the column carried the value, next to a statement where the same digits had
+    // already been blanked. Found by the third adversarial round, in the second round's fix.
+    config()->set('mcp.masking.patterns', ['*voucher_code*']);
+
+    $before = DB::connection('mcp_ctl')->table('mcp_audit_log')->count();
+
+    $response = callTool(app(ReadQueryTool::class), [
+        'sql' => "SELECT id FROM gift_card_items ORDER BY {$value}voucher_code",
+    ]);
+
+    expect($response->isError())->toBeTrue();
+    expect(DB::connection('mcp_ctl')->table('mcp_audit_log')->count())->toBe($before + 1);
+
+    $entry = DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first();
+
+    expect((string) $entry->parameters)->not->toContain($value);
+})->with([
+    // The first version of this test used ONLY the numeric vector — which the digit-run
+    // blanker already removed — so it passed while the alphanumeric one, the actual shape of
+    // a voucher code in this project, went to the trail verbatim in the `sql` field. Green
+    // for the wrong reason, on the class the test was written for.
+    'numeric id' => '44051401359',
+    'alphanumeric code' => 'a1b2c3d4e5',
+    'uuid-ish' => 'f47ac10b58cc4372',
+    // `$` is legal in a MySQL identifier but absent from ColumnMasker's tokenizer, so this
+    // spelling reaches the masker as TWO tokens and only the harmless one used to be
+    // redacted — leaving the secret standing in the trail. Two readers, two definitions of
+    // "token" (round 6).
+    'separated by a dollar' => 'a1b2c3d4e5$',
+]);
+
+it('records a refusal even when the statement cannot be parsed at all', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    $before = DB::connection('mcp_ctl')->table('mcp_audit_log')->count();
+
+    // Unterminated literal: the scanner refuses, so the literals cannot be located and the
+    // statement may not be stored. The trail still records that someone tried, and how big
+    // the attempt was — a refusal to parse is where a value is MOST likely to be hiding.
+    $response = callTool(app(ReadQueryTool::class), [
+        'sql' => "SELECT id FROM gift_card_items WHERE voucher_code = 'a1b2c3d4e5",
+    ]);
+
+    expect($response->isError())->toBeTrue();
+    expect(DB::connection('mcp_ctl')->table('mcp_audit_log')->count())->toBe($before + 1);
+
+    $params = json_decode((string) DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first()->parameters, true);
+
+    // Round 7: an unterminated literal no longer withholds the row. The skeleton does not
+    // parse quoting at all — an unclosed quote simply swallows the rest as one `?` — so the
+    // shape survives while the value cannot.
+    expect($params['outcome'])->toBe('rejected')
+        ->and($params['sql'])->toContain('?')
+        ->and($params['sql'])->not->toContain('a1b2c3d4e5');
+});
 
 it('read_query caps the statement, because a comment now costs its full length', function () {
     test()->actingAs(readAccount(), 'mcp');
@@ -985,7 +1328,9 @@ it('read_query redacts the tested value from the audit trail', function () {
     // credential-shaped value does not, or the log becomes another place it lives.
     expect($params['sql'])->not->toContain('a1b2c3d4e5');
     expect($params['sql'])->toContain('order_id = 10');
-    expect($params['masked_predicate'])->toBe(['voucher_code']);
+    // Since 0.3.6 this field holds the config RULE that made the column masked, not the
+    // caller's token — a token matching `*voucher_code*` may BE a voucher code.
+    expect($params['masked_predicate'])->toBe(['gift_card_items.voucher_code']);
 
     // The trail has to survive as SQL: the redacted clause is spliced back BETWEEN
     // keywords, so losing the whitespace around it fuses `WHERE` onto the column and
@@ -1059,6 +1404,39 @@ it('schema.describe hides blocked tables from the listing', function () {
 
     expect($tables)->toContain('customers');
     expect($tables)->not->toContain('sessions');
+});
+
+it('schema.describe refuses a table name that is not a bare identifier', function () {
+    test()->actingAs(readAccount(), 'mcp');
+
+    // Not a style rule — an injection boundary. `Schema::getColumns()` compiles the name into
+    // raw SQL via `Grammar::quoteString()`, which is literally `return "\'$value\'"`: no
+    // escaping, no binding. On MySQL this payload compiles to
+    //   … where table_schema = 'db' and table_name = 'x' union select password,… from customers #'
+    // and returns the passwords as `columns[].name` — past QueryGuard (it is not the caller's
+    // SELECT), past the blocklist (the crafted name matches no pattern) and past ColumnMasker
+    // (the values arrive as schema metadata, not row data). sqlite reads its schema through
+    // PRAGMA, so the payload cannot be executed here; what IS assertable on any driver is that
+    // the name never reaches the schema query, which is the boundary itself.
+    $payloads = [
+        "x' union select password,'t','t','t','YES','t','t','t','t' from customers #",
+        "customers' --",
+        'customers`',
+        'customers WHERE 1',
+        "customers'",
+    ];
+
+    foreach ($payloads as $payload) {
+        $response = callTool(app(SchemaDescribeTool::class), ['table' => $payload]);
+
+        expect($response->isError())->toBeTrue("payload not refused: {$payload}");
+    }
+
+    // And the refusal is trailed — a sweep through this tool used to leave nothing at all.
+    $rows = DB::connection('mcp_ctl')->table('mcp_audit_log')->get();
+
+    expect($rows)->toHaveCount(count($payloads))
+        ->and(json_decode((string) $rows[0]->parameters, true)['outcome'])->toBe('rejected');
 });
 
 it('schema.describe refuses to describe a blocked table', function () {

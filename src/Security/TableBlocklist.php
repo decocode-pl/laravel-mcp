@@ -22,15 +22,28 @@ class TableBlocklist
 
     public function isBlocked(string $table): bool
     {
+        return $this->patternFor($table) !== null;
+    }
+
+    /**
+     * WHICH configured pattern blocks this table — what the audit trail may name.
+     *
+     * Same distinction as `ColumnMasker::maskingRuleFor()`, for the same reason: the token
+     * came from the caller and may BE the value (`mcp_<secret>` matches the shipped `mcp_*`),
+     * while the pattern came from the deployment's config and cannot carry data. A refusal
+     * message shows the caller their own token; the trail gets this.
+     */
+    public function patternFor(string $table): ?string
+    {
         $table = strtolower($table);
 
         foreach ($this->patterns as $pattern) {
             if (PatternMatcher::matches(strtolower((string) $pattern), $table)) {
-                return true;
+                return (string) $pattern;
             }
         }
 
-        return false;
+        return null;
     }
 
     /**

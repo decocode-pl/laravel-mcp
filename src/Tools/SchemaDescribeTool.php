@@ -6,7 +6,9 @@ namespace Decocode\LaravelMcp\Tools;
 
 use Decocode\LaravelMcp\Capabilities\Capability;
 use Decocode\LaravelMcp\Security\ColumnMasker;
+use Decocode\LaravelMcp\Security\QueryGuardException;
 use Decocode\LaravelMcp\Security\TableBlocklist;
+use Decocode\LaravelMcp\Security\TrailRedactor;
 use Decocode\LaravelMcp\Support\GrantPlanner;
 use Illuminate\Contracts\JsonSchema\JsonSchema;
 use Illuminate\Support\Facades\Schema;
@@ -51,10 +53,26 @@ class SchemaDescribeTool extends AbstractDiagnosticTool
         return 'tool';
     }
 
+    /**
+     * The trail for a describe a guard refused. Same shape as the success path records, so a
+     * refusal and a completed call answer the same question about the same field.
+     */
+    protected function rejectionAttempt(Request $request): array
+    {
+        $table = $request->get('table');
+
+        return is_string($table)
+            ? ['action' => 'describe', 'table' => TrailRedactor::identifier($table)]
+            : ['action' => 'describe'];
+    }
+
     protected function run(Request $request): array
     {
         $validated = $request->validate([
-            'table' => ['nullable', 'string'],
+            // Capped like count_rows' `table` (0.3.6): the name reaches `mcp_audit_log` even
+            // for a REFUSED describe, and the trail is fail-closed — filling it up stops every
+            // tool. Measured before the cap: a 200 KB table name wrote a 200 KB audit row.
+            'table' => ['nullable', 'string', 'max:255'],
         ]);
 
         $connection = (string) config('mcp.read.connection', 'mcp_ro');
@@ -91,12 +109,39 @@ class SchemaDescribeTool extends AbstractDiagnosticTool
      */
     private function describeTable(string $connection, string $table): array
     {
+        // The name must be a bare identifier, and this check has to come FIRST.
+        //
+        // `Schema::getColumns()` compiles the name into raw SQL through
+        // `Grammar::quoteString()`, which is `return "'$value'"` — no escaping, no binding.
+        // So a name closing the quote is a UNION against `information_schema.columns`:
+        //   x' union select password,'t','t','t','YES','t','t','t','t' from customers #
+        // compiles to valid MySQL and returns the passwords as `columns[].name`. That path
+        // reaches ANY table and ANY column the read account can see, past QueryGuard (it is
+        // not the caller's SELECT), past the blocklist (the crafted name matches no pattern)
+        // and past ColumnMasker (the values arrive as schema metadata, not as row data).
+        // `count_rows` has had this check since it started interpolating a table name; this
+        // tool interpolates one too, through a framework helper that looks safe and is not.
+        if (preg_match('/^[a-zA-Z0-9_]+$/', $table) !== 1) {
+            throw new QueryGuardException('Table must be a plain identifier.');
+        }
+
         if ($this->blocklist->isBlocked($table)) {
             return [
                 'payload' => ['error' => "Table [{$table}] is blocked from MCP access."],
-                'audit_params' => ['action' => 'describe', 'table' => $table, 'blocked' => true],
+                // `outcome: rejected`, set explicitly: this tool answers a refusal IN BAND
+                // (an error payload, not an exception), so without it the trail's default
+                // for a returning call — `ok` since 0.3.6 — would record probing a blocked
+                // table as a successful describe, and `--outcome=rejected` would never show
+                // it. Two of the four tools refuse this way.
+                'audit_params' => ['action' => 'describe', 'table' => TrailRedactor::identifier($table), 'blocked' => true, 'outcome' => 'rejected'],
             ];
         }
+
+        // Declared before the query, exactly as read_query/count_rows do. Without it a
+        // `QueryException` from getColumns() wrote NOTHING: logAttempt() returns early on a
+        // null attempt, so an error-based sweep through this tool left no trace at all — the
+        // one shape the trail must not offer.
+        $this->recordAttempt(['action' => 'describe', 'table' => TrailRedactor::identifier($table)]);
 
         $columns = array_map(function (array $column) use ($table): array {
             $name = (string) $column['name'];
@@ -121,7 +166,7 @@ class SchemaDescribeTool extends AbstractDiagnosticTool
         return [
             'payload' => ['table' => $table, 'columns' => $columns],
             'row_count' => count($columns),
-            'audit_params' => ['action' => 'describe', 'table' => $table],
+            'audit_params' => ['action' => 'describe', 'table' => TrailRedactor::identifier($table)],
         ];
     }
 }

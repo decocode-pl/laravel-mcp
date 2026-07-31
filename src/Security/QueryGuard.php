@@ -180,13 +180,19 @@ class QueryGuard
             throw new QueryGuardException('Empty projection.');
         }
 
-        foreach ($this->splitTopLevel($projection) as $item) {
+        foreach ($this->splitTopLevel($projection) as $position => $item) {
             $item = trim($item);
 
             if (! $this->isSafeProjectionItem($item)) {
+                // The item is NOT echoed back. It is caller text, and since 0.3.6 a refusal
+                // is written to `mcp_audit_log` — so quoting it here put the projection into
+                // the trail's `refusal` field verbatim, beside a `sql` field where the same
+                // identifiers had just been redacted. Its position is enough to fix the query;
+                // the caller wrote it and still has it.
                 throw new QueryGuardException(
                     'Column aliasing / expressions are not allowed in read_query '
-                    .'(masking keys on the result column name). Offending item: '.$item
+                    .'(masking keys on the result column name). Offending item is #'
+                    .($position + 1).' in the projection.'
                 );
             }
         }

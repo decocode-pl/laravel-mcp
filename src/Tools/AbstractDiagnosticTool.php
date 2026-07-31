@@ -9,6 +9,7 @@ use Decocode\LaravelMcp\Audit\AuditLogger;
 use Decocode\LaravelMcp\Capabilities\CapabilityResolver;
 use Decocode\LaravelMcp\Security\DatabaseErrorReason;
 use Decocode\LaravelMcp\Security\QueryGuardException;
+use Decocode\LaravelMcp\Security\TrailRedactor;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\QueryException;
@@ -100,6 +101,13 @@ abstract class AbstractDiagnosticTool extends Tool
 
         // Re-check at execution time: visibility and execution are independent locks.
         if (! $resolver->allows($account, $this->capability())) {
+            // Trailed, since 0.3.6. An identity calling a tool its grants do not cover is the
+            // plainest form of "who is probing", and it used to leave NOTHING — so an account
+            // whose grant had been revoked could sweep every tool in the package invisibly,
+            // which is the same question this release exists to answer, one layer up.
+            $this->attempt = ['tool' => $this->name(), 'capability' => $this->capability()];
+            $this->logAttempt($audit, $account, 'denied');
+
             return Response::error('This MCP identity is not permitted to use this tool.');
         }
 
@@ -112,10 +120,91 @@ abstract class AbstractDiagnosticTool extends Tool
         try {
             $outcome = $this->run($request);
         } catch (QueryGuardException $e) {
+            // A guard refuses BEFORE anything reaches the database, so recordAttempt() has
+            // not run and the trail would otherwise stay empty. It did, for five releases:
+            // `--outcome=rejected` in the reader described a row nobody ever wrote, and an
+            // operator asking "did anyone probe a masked column" read the resulting zero as
+            // "nobody tried". That is the wrong answer to the one question the trail exists
+            // to answer — and the MOST wrong on the deployments where `masking.filterable`
+            // is empty, because there EVERY predicate on a masked column is refused here.
+            if ($this->attempt === null) {
+                // What the guard refused ON, when it was a masked column: recorded as the
+                // CONFIG RULE, never the caller's token. The token is what matched a glob,
+                // and a token matching `*voucher_code*` may BE a voucher code — naming it
+                // here would write the value out the side, past the blanking applied to the
+                // statement in the very same row.
+                //
+                // The reason is rebuilt from those rules for the same reason: the guard's own
+                // sentence names the token, and redacting prose after the fact is guesswork.
+                //
+                // Written under the SAME key the success path uses, so one question — "who
+                // went after this masked column" — has one answer covering both the calls
+                // that ran and the calls that were stopped. Without it `--masked-only`
+                // reported zero probes on every deployment where the column is not
+                // filterable, which is all five of them.
+                $rules = $e->maskedRules();
+                $blocked = $e->blockedPattern();
+
+                if ($blocked !== null) {
+                    // Its OWN field. A blocked table and a masked column are different
+                    // questions and the trail is read by filtering on them — see
+                    // QueryGuardException::$blockedPattern for what sharing one field did to
+                    // `--masked-only`.
+                    $pattern = TrailRedactor::rules([$blocked])[0];
+
+                    $trail = [
+                        'blocked_pattern' => $pattern,
+                        'refusal' => TrailRedactor::reason(
+                            $e->reasonCode().': the statement referenced a table blocked by '.$pattern.'.'
+                        ),
+                    ];
+                } elseif ($rules !== []) {
+                    // Bounded ONCE and reused: the field and the sentence must not be able to
+                    // disagree about which rules this refusal was about, and a policy that caps
+                    // one field and not its neighbour is a policy waiting to drift.
+                    $bounded = TrailRedactor::rules($rules);
+
+                    $trail = [
+                        'masked_predicate' => $bounded,
+                        'refusal' => TrailRedactor::reason(
+                            $e->reasonCode().': the condition referenced a column masked by '
+                            .implode(', ', $bounded).'.'
+                        ),
+                    ];
+                } elseif ($e->reasonCode() === 'guard') {
+                    // A plain guard refusal — `Empty projection.`, `Forbidden keyword: …` off a
+                    // fixed list, `Offending item is #N`. None of these interpolate caller bytes
+                    // (every site was checked), so the message is safe to store.
+                    $trail = ['refusal' => TrailRedactor::reason($e->getMessage())];
+                } else {
+                    // A masked-column / blocked-table refusal that reached here with NO rule to
+                    // name — the invariant `maskingRuleFor() ⟺ shouldMask()` says this cannot
+                    // happen, but the message on THIS path names the caller's token in `[…]`, and
+                    // `reason()` is a deny-list that would pass it (a bare identifier is not a
+                    // digit run). So the fallback records the reason CODE alone, never the
+                    // sentence: the one branch where the sentence is unsafe is the one branch that
+                    // must not use it, invariant or no invariant. This is the hardening PR-001
+                    // asked for — the safety net made actually safe rather than only apparently so.
+                    $trail = ['refusal' => $e->reasonCode()];
+                }
+
+                $this->attempt = $this->rejectionAttempt($request) + $trail;
+            }
+
             $this->logAttempt($audit, $account, 'rejected');
 
             return Response::error('Query rejected: '.$e->getMessage());
         } catch (ValidationException $e) {
+            // Trailed too (0.3.6): the arguments never reached a guard, so nothing is known
+            // about them and none are recorded — but the CALL happened, and a run of malformed
+            // calls is a probe like any other. Only the field names are kept; they come from
+            // the tool's own schema, not from the caller's values.
+            if ($this->attempt === null) {
+                $this->attempt = ['tool' => $this->name(), 'invalid_fields' => array_slice(array_keys($e->errors()), 0, 16)];
+            }
+
+            $this->logAttempt($audit, $account, 'invalid');
+
             // A missing or ill-typed argument (e.g. calling read_query without
             // `sql`): surface the framework's field-level message so the operator
             // fixes the call, instead of the generic "failed to run".
@@ -153,7 +242,12 @@ abstract class AbstractDiagnosticTool extends Tool
             $audit->log(
                 channel: $this->channel(),
                 name: $this->name(),
-                parameters: (array) ($outcome['audit_params'] ?? []),
+                // Records `outcome: ok` explicitly, matching what logAttempt() writes on the
+                // failure paths. Until 0.3.6 success was encoded as the ABSENCE of the field,
+                // so a reader had to infer it — and "no marker means fine" is the reading that
+                // turns a row written by something else, or a truncated write, into a success.
+                // `+` keeps a tool's own value if it ever sets one.
+                parameters: (array) ($outcome['audit_params'] ?? []) + ['outcome' => 'ok'],
                 accountId: $account instanceof Model ? (int) $account->getKey() : null,
                 rowCount: $outcome['row_count'] ?? null,
                 resultSummary: $outcome['summary'] ?? null,
@@ -196,6 +290,47 @@ abstract class AbstractDiagnosticTool extends Tool
     protected function recordAttempt(array $parameters): void
     {
         $this->attempt = $parameters;
+    }
+
+    /**
+     * What the trail should record when a GUARD refuses the call — i.e. before the tool
+     * got anywhere near declaring an attempt of its own.
+     *
+     * The default records nothing beyond the refusal reason, which is right for tools whose
+     * arguments are already structured (a table name, an id). Tools that accept SQL override
+     * it, and the rule for them is absolute: **the refused statement may only be recorded as
+     * a SKELETON** — every token that is not a known SQL keyword becomes `?`
+     * (TrailRedactor::statement()). At this point nothing is known about which columns the
+     * statement touched, so the redaction that protects the success path (which cuts the
+     * values compared against MASKED columns, by name) cannot run — and the values in a
+     * refused probe are exactly the ones worth protecting. Keeping only the keywords is the
+     * one policy that does not depend on guessing how a value might be spelled.
+     *
+     * @return array<string,mixed>
+     */
+    protected function rejectionAttempt(Request $request): array
+    {
+        return [];
+    }
+
+    /**
+     * A statement as the trail may hold it, or the fact that it may not hold it.
+     *
+     * The redaction itself lives in TrailRedactor — one implementation, so the two tools
+     * that record refusals cannot drift apart, and so the rule is testable on its own. What
+     * this method adds is the SHAPE of the recorded row: either the statement, or a stand-in
+     * that says why it is missing and how big it was. An operator has to be able to tell a
+     * one-line probe from a 60 KB blob even when neither may be stored.
+     *
+     * @return array<string,mixed>
+     */
+    protected static function safeStatement(string $sql, string $key = 'sql'): array
+    {
+        $redacted = TrailRedactor::statement($sql);
+
+        return $redacted === null
+            ? [$key.'_omitted' => 'unparsable', $key.'_bytes' => strlen($sql)]
+            : [$key => $redacted];
     }
 
     /**

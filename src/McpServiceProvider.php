@@ -10,6 +10,7 @@ use Decocode\LaravelMcp\Console\AccountCreateCommand;
 use Decocode\LaravelMcp\Console\AccountGrantCommand;
 use Decocode\LaravelMcp\Console\AccountListCommand;
 use Decocode\LaravelMcp\Console\AccountRevokeCommand;
+use Decocode\LaravelMcp\Console\AuditReportCommand;
 use Decocode\LaravelMcp\Console\GrantsDiffCommand;
 use Decocode\LaravelMcp\Console\GrantsPrintCommand;
 use Decocode\LaravelMcp\Console\InstallCommand;
@@ -71,6 +72,7 @@ class McpServiceProvider extends ServiceProvider
                 GrantsPrintCommand::class,
                 GrantsDiffCommand::class,
                 MaskingAuditCommand::class,
+                AuditReportCommand::class,
                 AccountCreateCommand::class,
                 AccountListCommand::class,
                 AccountGrantCommand::class,

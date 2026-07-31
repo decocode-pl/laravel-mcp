@@ -195,9 +195,14 @@ final class SqlQuoteScanner
             $name = substr($sql, $offset + 1, $length - 2);
 
             if (preg_match(self::IDENTIFIER_BODY, $name) !== 1) {
+                // The offset, NOT the content. This message is the only one in the package
+                // that used to quote caller bytes back — and since 0.3.6 refusals are written
+                // to `mcp_audit_log`, quoting them meant the trail recorded, in the reason
+                // field, precisely the text it had just declined to record as a statement.
+                // An operator does not need the bytes to fix their query; they wrote them.
                 throw new QueryGuardException(
-                    'A back-quoted identifier may only contain letters, digits, `_` and `$` — '
-                    ."[{$name}] does not, and its content would otherwise be read as SQL."
+                    'A back-quoted identifier may only contain letters, digits, `_` and `$` — the one at '
+                    ."offset {$offset} ({$length} bytes) does not, and its content would otherwise be read as SQL."
                 );
             }
         }

@@ -399,6 +399,50 @@ it('reads filterable rules from config', function () {
     expect($masker->shouldMask('voucher_code', 'gift_card_items'))->toBeTrue();
 });
 
+it('never masks a column it cannot attribute to a rule', function () {
+    // The trail writer leans on this. When a guard refuses a masked column it records the
+    // config RULE; if `maskingRuleFor()` returned null for a column `shouldMask()` had just
+    // called masked, the writer would fall through to storing the exception MESSAGE — which
+    // names the token the CALLER wrote, and a token matching `*voucher_code*` may BE a
+    // voucher code. Two readers of one precedence is how this package has drifted before, so
+    // the agreement is asserted as a PROPERTY over the whole decision table rather than on
+    // the handful of cases someone thought to list.
+    $masker = new ColumnMasker(
+        patterns: ['*email*', '*voucher_code*'],
+        allowlist: ['public_email'],
+        partial: [],
+        placeholder: '[masked]',
+        scrubJson: false,
+        tablePatterns: ['customers' => ['name'], 'orders*' => ['gift_card']],
+        // The un-mask has to name a GLOBALLY masked column, or it exercises nothing: with a
+        // column no pattern matches anyway, both methods answer "not masked" whether or not
+        // they consult the allowlist, and a mutation removing that consultation stays green.
+        // Measured — the first version of this test used `tracks.name` and did exactly that.
+        tableAllowlist: ['tracks' => ['*email*']],
+    );
+
+    $columns = [
+        'email', 'public_email', 'name', 'gift_card', 'a1b2c3d4e5voucher_code',
+        'id', 'NAME', 'Email', 'a1b2c3d4e5$voucher_code', 'address_2',
+    ];
+
+    $disagreements = [];
+
+    foreach ([null, 'customers', 'tracks', 'orders_2026', 'other'] as $table) {
+        foreach ($columns as $column) {
+            $masked = $masker->shouldMask($column, $table);
+            $rule = $masker->maskingRuleFor($column, $table);
+
+            if ($masked !== ($rule !== null)) {
+                $disagreements[] = ($table ?? 'null').'.'.$column.' masked='.var_export($masked, true)
+                    .' rule='.var_export($rule, true);
+            }
+        }
+    }
+
+    expect($disagreements)->toBe([]);
+});
+
 function filterableMasker(): ColumnMasker
 {
     return new ColumnMasker(

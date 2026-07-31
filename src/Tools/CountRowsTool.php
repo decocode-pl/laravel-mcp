@@ -9,6 +9,7 @@ use Decocode\LaravelMcp\Security\MaskedPredicateGuard;
 use Decocode\LaravelMcp\Security\QueryGuard;
 use Decocode\LaravelMcp\Security\QueryGuardException;
 use Decocode\LaravelMcp\Security\TableBlocklist;
+use Decocode\LaravelMcp\Security\TrailRedactor;
 use Illuminate\Contracts\JsonSchema\JsonSchema;
 use Illuminate\Support\Facades\DB;
 use Laravel\Mcp\Request;
@@ -82,11 +83,44 @@ class CountRowsTool extends AbstractDiagnosticTool
         return 'query';
     }
 
+    /**
+     * The trail for a call a guard refused. The table name is a bare identifier by policy,
+     * so it is recorded as given; the WHERE fragment goes through the same blanking as a
+     * refused statement — it is the half that carries the values.
+     */
+    protected function rejectionAttempt(Request $request): array
+    {
+        $attempt = [];
+
+        if (is_string($table = $request->get('table'))) {
+            // Recorded even when it is not a valid identifier (that may be the refusal).
+            // Through TrailRedactor rather than a local scrub: the first version repeated
+            // the control-byte regex here and the two copies had already drifted — this one
+            // wrote an EMPTY table name where the shared one writes `[unprintable]`.
+            $attempt['table'] = TrailRedactor::identifier($table);
+        }
+
+        if (is_string($where = $request->get('where')) && $where !== '') {
+            // Reduced to a skeleton by safeStatement() — see ReadQueryTool::rejectionAttempt().
+            $attempt += self::safeStatement($where, 'where');
+        }
+
+        return $attempt;
+    }
+
     protected function run(Request $request): array
     {
         $validated = $request->validate([
-            'table' => ['required', 'string'],
-            'where' => ['nullable', 'string'],
+            'table' => ['required', 'string', 'max:255'],
+            // Capped for the same reason `read_query` caps `sql` (0.3.5), and the gap was
+            // only visible once refusals started leaving a trail (0.3.6): the predicate
+            // guard's own MAX_LENGTH applies INSIDE assertPredicate, so a fragment that
+            // never reaches it — refused earlier, or refused for being too long — used to
+            // arrive at the trail writer at full size. Measured: a 2 MB `where` produced a
+            // 2 MB row in `mcp_audit_log` without passing a single guard. The trail
+            // redactor truncates too; this is the outer bound, so the cost is refused
+            // before it is paid rather than after.
+            'where' => ['nullable', 'string', 'max:65536'],
         ]);
 
         $table = (string) $validated['table'];
@@ -98,7 +132,11 @@ class CountRowsTool extends AbstractDiagnosticTool
         }
 
         if ($this->blocklist->isBlocked($table)) {
-            throw new QueryGuardException("Table [{$table}] is blocked from MCP access.");
+            // See ReadQueryTool: the trail records the blocklist PATTERN, not the caller's token.
+            throw QueryGuardException::forBlockedTable(
+                "Table [{$table}] is blocked from MCP access.",
+                $this->blocklist->patternFor($table)
+            );
         }
 
         // A count filtered on a masked column would be an existence oracle for that
@@ -127,7 +165,17 @@ class CountRowsTool extends AbstractDiagnosticTool
         $this->guard->validate($sql);
 
         if (($blocked = $this->blocklist->firstBlockedReference($sql)) !== null) {
-            throw new QueryGuardException("Reference to a blocked table [{$blocked}] is not allowed.");
+            // Same treatment as the blocklist check above and as read_query's: the trail gets
+            // the PATTERN, never the token. This is the second of the two blocklist sites in
+            // this tool, and the round that closed the first one missed it — measured on the
+            // fix itself: `where` arrived at the trail as `? IS NULL` while the token beside
+            // it sat verbatim in `refusal`, which is the leak the skeleton exists to prevent.
+            // Reachable from `where`, not only from `table`: the assembled statement is what
+            // is scanned, so any identifier the caller writes into the predicate lands here.
+            throw QueryGuardException::forBlockedTable(
+                "Reference to a blocked table [{$blocked}] is not allowed.",
+                $this->blocklist->patternFor($blocked)
+            );
         }
 
         $connection = (string) config('mcp.read.connection', 'mcp_ro');
@@ -157,7 +205,12 @@ class CountRowsTool extends AbstractDiagnosticTool
         // text: with a credential-shaped column the trail is worth more than the refusal
         // we deliberately did not make, so it has to be greppable without parsing SQL.
         if ($maskedPredicate !== []) {
-            $audit['masked_predicate'] = $maskedPredicate;
+            // The config RULES, not the caller's tokens — see QueryGuardException::$maskedRules
+            // for why. `redactMaskedLiterals()` above still gets the raw columns: it needs the
+            // exact spelling to locate the values it cuts out of the statement.
+            $audit['masked_predicate'] = TrailRedactor::rules(
+                $this->predicateGuard->maskingRulesFor($maskedPredicate, $table)
+            );
         }
 
         // Same order as read_query: the trail is prepared, then declared, and only then does
