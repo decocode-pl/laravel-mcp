@@ -44,20 +44,18 @@ namespace Decocode\LaravelMcp\Security;
  * reads `"x"` as an IDENTIFIER, so treating it as a literal would let a column
  * comparison pass as equality.
  *
- * BACK-TICKS ARE NEUTRALISED, NOT PARSED: normalizeForShapes() turns every back-tick into
- * a space without checking that they pair up, so the CONTENT of a quoted identifier is
- * read as SQL structure. `` `voucher_code = 'a'` `` — one identifier to MySQL — is read
- * here as a vouched-for equality. That is safe today only because MySQL then fails the
- * statement with "unknown column" before anything is audited or returned, i.e. the safety
- * rests on the SERVER rejecting it, not on this guard. Worth closing before `read_query`
- * reuses this path.
- *
- * KNOWN ENVIRONMENTAL PREMISE: literal collapsing assumes backslash escaping. Under
- * the non-default `sql_mode=NO_BACKSLASH_ESCAPES` a crafted literal can re-pair the
- * quotes the scanner sees and hide a column reference from it entirely — in which
- * case no shape is checked at all. That residuum predates this guard and applies
- * equally to the blanket refusal it relaxes (see PLAN §15 poz. 19); the
- * quote-agnostic stripper that closes it is a separate change.
+ * QUOTING IS ESTABLISHED BEFORE ANY SHAPE IS READ. assertPredicate() runs
+ * SqlQuoteScanner first, which refuses a fragment whose literals would be paired
+ * differently under `sql_mode=NO_BACKSLASH_ESCAPES` and one whose back-quoted identifiers
+ * do not contain plain identifiers. Both used to be open premises here: literal collapsing
+ * assumed backslash escaping (so a crafted literal could re-pair the quotes and hide a
+ * column reference entirely, in which case NO shape was checked at all), and
+ * normalizeForShapes() turned back-ticks into spaces without checking they pair up (so
+ * `` `voucher_code = 'a'` `` — ONE identifier to MySQL — read here as a vouched-for
+ * equality, survivable only because the SERVER then failed the statement). With the
+ * scanner ahead of them, collapsing reads the same literals MySQL will, and a back-tick
+ * can only ever wrap a bare name — so neutralising it is now a simplification, not an
+ * assumption. Both closed in 0.3.5, when read_query started reusing this path.
  */
 class MaskedPredicateGuard
 {
@@ -74,13 +72,6 @@ class MaskedPredicateGuard
      * because there MySQL converts the LITERAL to the column's type.
      */
     private const LITERAL = "''";
-
-    /**
-     * The same literal, un-collapsed — for reading the ACTUAL values out of a raw
-     * fragment (redactMaskedLiterals). Kept beside LITERAL, and both fed through the
-     * one shape builder, so the verification and redaction paths cannot drift apart.
-     */
-    private const RAW_LITERAL = "'(?:[^'\\\\]|\\\\.)*'";
 
     /**
      * Marker left where a vouched-for term was erased. A control byte, so it cannot
@@ -185,6 +176,19 @@ class MaskedPredicateGuard
         // allowed because they are ordinary whitespace.
         self::assertNoControlCharacters($rawFragment);
 
+        // Establish where the literals and quoted identifiers ARE before anything reads
+        // shapes off them. Everything below — the collapsing, the erasure patterns, the
+        // boolean-context check — is only meaningful once the fragment parses the same way
+        // for us and for MySQL, and this is what refuses the fragments where it does not.
+        //
+        // Deliberately redundant: assertNoSubquery() below normalises through the same
+        // scanner, so an ambiguous fragment would be refused there too. Stated plainly
+        // because a mutation test proves it — the point of the call is that THIS method is
+        // self-contained (read_query reuses it without inheriting a checklist) rather than
+        // resting on a sibling check that happens to normalise, and on a fragment that
+        // collapses to empty the sibling never runs at all.
+        SqlQuoteScanner::assertUnambiguous($rawFragment);
+
         $fragment = self::collapseSingleQuotedLiterals($rawFragment);
 
         // A non-empty predicate that collapses to nothing is, by definition, a state in
@@ -225,23 +229,71 @@ class MaskedPredicateGuard
      * Collapse single-quoted string literals to an empty literal, so the scanners read
      * operators and identifiers only. Idempotent.
      *
-     * NOT a sanitizer, despite being public: it leaves double-quoted text, back-ticks and
-     * comments untouched, and its notion of where a literal ends assumes backslash
-     * escaping (see the class docblock). It exists so every scan that must agree with
-     * THIS guard about where a literal starts reads the same rule. `QueryGuard` keeps its
-     * own, stricter stripper for `read_query` — that one also blanks double-quoted text,
-     * which is right there and wrong here, so the two are deliberately not shared.
+     * NOT a sanitizer, despite being public: it leaves back-ticks and comments untouched,
+     * and it is not length-preserving (that is `QueryGuard`'s mask, which has to carry
+     * offsets). What it IS: the shortest reading in which shape patterns can match a literal
+     * as the two-byte token `''`.
      *
-     * Fails CLOSED: an engine failure here used to cast to `''` and silently disable every
-     * check downstream (see Pcre). `QueryGuard`'s stripper already fell back to the
-     * untouched SQL for the same reason — same pair of functions, opposite semantics,
-     * which is exactly the drift this now removes.
+     * Where a literal begins and ends is decided by SqlQuoteScanner — the same authority the
+     * rest of the package reads — rather than by a regex of its own. It used to use
+     * `/'(?:[^'\\]|\\.)*'/`, which disagreed with the scanner about the DOUBLED quote:
+     * `'a''b'` is one literal to the scanner and to MySQL, and two to that pattern. The
+     * disagreement happened to fail closed (the residue tripped the boolean-context check,
+     * so a code containing an apostrophe was simply unfilterable), but a docblock two methods
+     * up asserted the two readings agreed — and an agreement that holds by luck is the exact
+     * shape of defect this class keeps producing.
      *
-     * @throws QueryGuardException if the pattern could not be applied
+     * Fails CLOSED: an engine failure used to cast to `''` and silently disable every check
+     * downstream (see Pcre); ambiguous quoting is refused by the scanner.
+     *
+     * @throws QueryGuardException if the quoting is ambiguous or unterminated
      */
     public static function collapseSingleQuotedLiterals(string $sql): string
     {
-        return Pcre::replace("/'(?:[^'\\\\]|\\\\.)*'/", "''", $sql);
+        [$collapsed] = self::rewriteLiterals($sql, static fn (): string => "''");
+
+        return $collapsed;
+    }
+
+    /**
+     * Rewrite every string literal in $sql through $replace, and return the rewritten text
+     * together with the literals in the order they were found.
+     *
+     * THE single reader of "where are the literals" for this class. Both callers used to
+     * decide that for themselves and, three separate times, decided differently:
+     * verification and redaction disagreed about back-ticks, then about a missing separator,
+     * and most recently about the DOUBLED QUOTE — `'a''b'` is ONE literal to MySQL and to
+     * the scanner, and was TWO to the regex redaction still used. That last one both
+     * accepted a predicate the previous release refused AND wrote its value to the audit log
+     * in the clear, because a shape that verified could no longer be located for cutting.
+     *
+     * Splitting the PATTERN into one builder (an earlier fix) was not enough, because the
+     * drift was in the INPUT. This is the version that has no next spelling: there is one
+     * scan, and both readings are derived from it.
+     *
+     * @param  callable(int, string): string  $replace  receives the literal's index and text
+     * @return array{string, list<string>}
+     *
+     * @throws QueryGuardException
+     */
+    private static function rewriteLiterals(string $sql, callable $replace): array
+    {
+        $rewritten = '';
+        $literals = [];
+        $cursor = 0;
+
+        foreach (SqlQuoteScanner::assertUnambiguous($sql) as [$offset, $length, $kind]) {
+            if ($kind !== SqlQuoteScanner::LITERAL) {
+                continue;
+            }
+
+            $literal = substr($sql, $offset, $length);
+            $literals[] = $literal;
+            $rewritten .= substr($sql, $cursor, $offset - $cursor).$replace(count($literals) - 1, $literal);
+            $cursor = $offset + $length;
+        }
+
+        return [$rewritten.substr($sql, $cursor), $literals];
     }
 
     /**
@@ -292,8 +344,10 @@ class MaskedPredicateGuard
      */
     private static function normalizeForShapes(string $fragment): string
     {
-        // Back-ticks become spaces (a quoted identifier reads as the bare one the shapes
-        // expect, the same neutralisation QueryGuard::filterClauses does), and every
+        // Back-ticks become spaces, so a quoted identifier reads as the bare one the shapes
+        // expect — the same neutralisation SqlQuoteScanner::mask() performs, and safe for
+        // the same reason: assertPredicate() has already refused any back-tick that does not
+        // wrap a plain identifier, so nothing inside one can survive as SQL structure. Every
         // whitespace byte becomes a plain space so a newline between tokens cannot hide an
         // operator. `\s` not `\s+` — collapsing runs would change the length.
         return strtolower(Pcre::replace('/\s/', ' ', str_replace('`', ' ', $fragment)));
@@ -499,25 +553,23 @@ class MaskedPredicateGuard
 
         // The placeholder below is only a trustworthy marker while the caller cannot spell
         // it. assertPredicate() guarantees that for the package's own call path; this makes
-        // the method safe on its own terms rather than by convention.
+        // the method safe on its own terms rather than by convention — as does re-establishing
+        // the quoting, since a fragment whose literals re-pair would have this method cut the
+        // wrong spans and write the very value it is here to remove.
         self::assertNoControlCharacters($rawFragment);
+        SqlQuoteScanner::assertUnambiguous($rawFragment);
 
         // ONE left-to-right pass decides where every literal begins and ends, the way any
-        // correct scanner must. Matching literals a second time with a regex does not:
-        // a masked column's name spelled INSIDE an ordinary literal re-pairs the quotes,
-        // and the match then straddles the boundary and leaves the next term's value in
-        // place — `note = 'x code = ' AND code = 'SECRET'` redacted to
-        // `note = 'x code = [redacted]SECRET'`. Placeholders make the boundaries a fact
-        // rather than something each pattern has to re-derive.
-        $literals = [];
-        $template = Pcre::replaceCallback(
-            '/'.self::RAW_LITERAL.'/',
-            function (array $m) use (&$literals): string {
-                $literals[] = $m[0];
-
-                return self::PLACEHOLDER.(count($literals) - 1).self::PLACEHOLDER;
-            },
-            $rawFragment
+        // correct scanner must — and it is the SAME pass verification used, not a second
+        // one that happens to agree. Matching literals again with a regex does not work:
+        // a masked column's name spelled INSIDE an ordinary literal re-pairs the quotes and
+        // the match straddles the boundary (`note = 'x code = ' AND code = 'SECRET'` →
+        // `note = 'x code = [redacted]SECRET'`), and a DOUBLED quote splits one literal
+        // into two, so a shape that verified could not be located to cut and its value went
+        // to the audit log verbatim. Placeholders make the boundaries a fact.
+        [$template, $literals] = self::rewriteLiterals(
+            $rawFragment,
+            static fn (int $index): string => self::PLACEHOLDER.$index.self::PLACEHOLDER
         );
 
         // Terms are LOCATED in the normalised reading and CUT from the template by offset.
@@ -609,23 +661,52 @@ class MaskedPredicateGuard
             $redactedFrom = $offset;
         }
 
-        // Restore what was not redacted — EXCEPT a literal that repeats a value the vetted
-        // term already compared a masked column against. `voucher_code = 'S' AND note = 'S'`
-        // otherwise wrote the secret to the audit table under the ordinary column, which
-        // defeats the whole point by adding one `AND`. Matching on the literal's TEXT is
-        // deliberate: it needs no notion of which column the copy sits on, so a spelling
-        // nobody anticipated cannot route around it.
+        // Restore what was not redacted — EXCEPT a literal that CONTAINS a value the vetted
+        // term compared a masked column against. `voucher_code = 'S' AND note = 'S'`
+        // otherwise wrote the secret to the audit table under an ordinary column, defeating
+        // the whole point by adding one `AND`. Matching on the value's TEXT is deliberate:
+        // it needs no notion of which column the copy sits on.
+        //
+        // CONTAINS, case-insensitively, not equals: an audit found that an exact match is
+        // routed around by the most natural diagnostic spelling there is —
+        // `WHERE code = 'ABC' OR note LIKE '%ABC%'` — and by a trailing space or different
+        // case, which MySQL's default collation would match anyway. The docblock here used
+        // to claim that "a spelling nobody anticipated cannot route around it"; wrapping the
+        // value in two per-cent signs did. Over-redaction is the failure direction this can
+        // afford: a short value redacts unrelated literals, which is visible in the trail
+        // rather than silent.
         //
         // Trimmed because absorbing a leading back-tick can put a separator space at the
         // very start, where it separates nothing.
+        $bodies = array_values(array_filter(array_map(
+            static fn (string $secret): string => self::literalBody($secret),
+            $secrets
+        ), static fn (string $body): bool => $body !== ''));
+
         return trim(Pcre::replaceCallback(
             '/'.self::PLACEHOLDER.'(\d+)'.self::PLACEHOLDER.'/',
-            function (array $m) use ($literals, $secrets): string {
+            function (array $m) use ($literals, $bodies): string {
                 $literal = $literals[(int) $m[1]] ?? '';
+                $body = self::literalBody($literal);
 
-                return in_array($literal, $secrets, true) ? '[redacted]' : $literal;
+                foreach ($bodies as $secret) {
+                    if (stripos($body, $secret) !== false) {
+                        return '[redacted]';
+                    }
+                }
+
+                return $literal;
             },
             $template
         ));
+    }
+
+    /**
+     * The text INSIDE a quoted literal. Comparisons are made on this, not on the literal as
+     * written, so `'%ABC%'` and `'ABC'` are recognised as carrying the same value.
+     */
+    private static function literalBody(string $literal): string
+    {
+        return strlen($literal) >= 2 ? substr($literal, 1, -1) : $literal;
     }
 }

@@ -35,12 +35,13 @@ use Laravel\Mcp\Request;
  * output — `count_rows(gift_card_items, "voucher_code = 'a1b2c3d4e5'") → 2` answers
  * "did this code get issued twice" using a value the operator already holds from
  * the customer's ticket, and reveals nothing else (the projection is `COUNT(*)`;
- * no row data exists in the response to leak). This tool takes the relaxation
- * first, and read_query separately, because its predicate is structurally the
- * narrowest in the package: a pure boolean WHERE with set operations, GROUP BY,
- * ORDER BY, HAVING and subqueries already refused, so the shape allow-list has a
- * small, auditable surface. MaskedPredicateGuard vets the shape; the columns used
- * land in the audit trail.
+ * no row data exists in the response to leak). This tool took the relaxation first
+ * because its predicate is structurally the narrowest in the package: a pure boolean
+ * WHERE with set operations, GROUP BY, ORDER BY, HAVING and subqueries already
+ * refused, so the shape allow-list has a small, auditable surface. read_query joined
+ * it in 0.3.5, through the same MaskedPredicateGuard, once its tail could be split
+ * into a relaxable WHERE and an unrelaxable sort region. The columns used land in the
+ * audit trail either way.
  */
 class CountRowsTool extends AbstractDiagnosticTool
 {
@@ -113,9 +114,10 @@ class CountRowsTool extends AbstractDiagnosticTool
         // call site would invite a copy that quietly skips one. An earlier cut left the
         // first two here and the guard's own docblock over-claimed as a result.
         //
-        // NOTE the asymmetry: read_query's own tail guard has NO such exemption — it
-        // scans WHERE together with ORDER BY, where a masked column stays an order
-        // oracle. Only count_rows honours `filterable` today.
+        // read_query calls this same method (0.3.5) on the WHERE clause it isolates, so the
+        // policy has exactly one implementation. What stays asymmetric is the RESPONSE: this
+        // tool answers with an integer, read_query with rows — which is why its sort region
+        // (ORDER BY / GROUP BY / HAVING) takes no exemption at all.
         $maskedPredicate = $this->predicateGuard->assertPredicate($where, $table);
 
         $sql = "SELECT COUNT(*) AS aggregate FROM `{$table}`"
@@ -139,8 +141,6 @@ class CountRowsTool extends AbstractDiagnosticTool
             $this->assertSqlModePinned();
         }
 
-        $count = (int) (DB::connection($connection)->selectOne($sql)->aggregate ?? 0);
-
         $audit = [
             'table' => $table,
             // The VALUE tested against a masked column is stripped before the trail is
@@ -159,6 +159,14 @@ class CountRowsTool extends AbstractDiagnosticTool
         if ($maskedPredicate !== []) {
             $audit['masked_predicate'] = $maskedPredicate;
         }
+
+        // Same order as read_query: the trail is prepared, then declared, and only then does
+        // the statement reach the database — so a call that dies mid-flight still leaves one.
+        // Both tools share the predicate policy; they must also share when the trail is
+        // committed, or the pair drifts exactly where the last three defects came from.
+        $this->recordAttempt($audit);
+
+        $count = (int) (DB::connection($connection)->selectOne($sql)->aggregate ?? 0);
 
         return [
             'payload' => ['table' => $table, 'count' => $count],

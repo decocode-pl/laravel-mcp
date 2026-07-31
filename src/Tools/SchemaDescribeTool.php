@@ -24,8 +24,9 @@ class SchemaDescribeTool extends AbstractDiagnosticTool
 
     protected string $description = 'Describe the database schema: list tables, or the columns of one table. '
         .'Blocked tables are hidden; each column notes whether its values are masked, and whether it can be '
-        .'filtered on — freely when un-masked, and for a masked column only as an equality test in '
-        .'count_rows. No row data is returned.';
+        .'filtered on — freely when un-masked, and for a masked column only as an equality test '
+        .'in a WHERE clause (count_rows or read_query), never in ORDER BY / GROUP BY / HAVING. '
+        .'No row data is returned.';
 
     public function __construct(
         private TableBlocklist $blocklist,

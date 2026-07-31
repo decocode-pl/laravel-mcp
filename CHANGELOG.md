@@ -3,6 +3,100 @@
 All notable changes to `decocode/laravel-mcp` are documented here.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.3.5] - 2026-07-31
+
+### Fixed — a failed query left no audit trail, which made the trail itself an oracle
+A tool that threw after handing its statement to the database returned an error **before** the audit
+block, so only calls that SUCCEEDED were recorded. That inverts what the trail is for, because a
+predicate can be made to fail exactly when it MATCHES: on MySQL 8.4.10,
+`WHERE code = '<guess>' AND EXP(id*1000) > 0` overflows only if a row comes back, so a hit raises
+SQLSTATE 22003 and a miss returns zero rows. A caller sweeping candidates got one bit per call while
+`mcp_audit_log` filled with nothing but the misses. The trail is the compensating control for the whole
+`filterable` relaxation, so "execute without a trace" is the one primitive it must not offer.
+- Tools now declare the attempt immediately before executing, and every failure path records it with
+  an `outcome` of `failed` or `rejected`. A hit and a miss both leave a trail — the entries are not
+  byte-identical (the failing one carries `outcome` and no row count), which is deliberate: what the
+  oracle needed was a MISSING entry, and an operator reading the log wants to see what happened.
+- The success path stays **fail-closed** (data is about to be returned, so an unrecordable disclosure
+  is refused); the failure path is best-effort, since the caller is already getting an error.
+- `count_rows` and `read_query` now commit the trail at the same point, so the pair cannot drift.
+
+### Fixed — `EXPLAIN` reached past the masked-column guards (present since 0.3.0)
+A `SELECT` whose `WHERE` referenced a masked column was refused; the SAME statement under `EXPLAIN`
+was not. Resolving the source table returned null for the whole `EXPLAIN` family, so masking was
+consulted **without a table** — and a column masked only through `masking.table_patterns` then read as
+unmasked. `guardProjection()` returned early for the same reason, so plans also skipped the aliasing
+and single-table checks. MySQL answers the predicate while planning, which makes this a real oracle,
+not a theoretical one: measured on 8.4.10, a hit plans as `type=const, rows=1` and a miss as
+`Extra=no matching row in const table`, while `LIKE 'aa%'` and `LIKE 'qq%'` estimate 100 rows and 1.
+That is a boolean oracle and a prefix oracle over a masked value.
+- Columns masked by the global `masking.patterns` were never exposed (masking resolves without a table
+  for those). **Deployments that mask per table should treat this as security-relevant.**
+- `EXPLAIN` / `DESCRIBE` wrappers are now stripped before every guard that reads the SELECT's SHAPE
+  (projection, single-table, DISTINCT), so a plan is held to the same rules. `enforceLimit()` still
+  skips the family — a plan returns no rows, so there is nothing to cap.
+- What may follow the wrapper is an **allow-list**: a `SELECT`, or a plain `DESCRIBE <table>`. Everything
+  else is refused — `EXPLAIN ANALYZE` (which **executes** the query and reports real row counts),
+  `EXPLAIN FORMAT=JSON` / `FORMAT=TREE` (which report more of the plan than these checks can read),
+  `TABLE t ORDER BY c` (MySQL 8.0.19+, explainable and containing no `SELECT` at all) and
+  `FOR CONNECTION`. Naming what is allowed cannot miss a keyword nobody thought of.
+
+### Fixed — quoting is established before anything reads the SQL
+Literal stripping assumed backslash escaping, which is only correct while `sql_mode` excludes
+`NO_BACKSLASH_ESCAPES`. Under that mode MySQL pairs quotes differently, so a crafted value re-pairs the
+literals the scanners see and a masked column can sit where none of them looks — no shape is checked at
+all. 0.3.4 pinned the session (`pinSqlMode`), which closed the environmental half; this closes the
+parser half, so the guards no longer rest on that pin having succeeded.
+- **`SqlQuoteScanner`** decides literals, back-quoted identifiers and comments in ONE left-to-right
+  pass, and scans the statement **twice — once under each escaping rule — refusing it when the two
+  readings disagree**. Ambiguity is not guessed at. Measured: `note = 'x\' -- ' AND code = '…'` returns
+  0 rows by default and 1 under `NO_BACKSLASH_ESCAPES`, because in the second reading the predicate is
+  a *comment*. Write `''` rather than `\'` inside a literal.
+- **Back-quoted identifiers are parsed, not neutralised.** `` `code = 'a'` `` is ONE identifier to
+  MySQL, but blanking the back-ticks made the guard read a vouched-for equality — leaving the server's
+  "unknown column" as the only thing refusing it. Their content must now be a plain identifier.
+- **A double quote outside a string literal is refused.** Its meaning is mode-dependent in a way no
+  single reading survives: with `ANSI_QUOTES` set `"x"` is an identifier, and without it — the default,
+  and the mode the package pins for itself — `"x"` is a STRING whose apostrophes are ordinary bytes.
+  Reading such a token as structure (as an earlier cut did, believing it conservative) let
+  `WHERE "a'" IS NOT NULL AND code LIKE 'ab%' AND "'b" …` pair its two apostrophes across the predicate:
+  MySQL executed the filter while every scanner saw a blank, so the masked column vanished from the
+  oracle guard and the same trick hid `UNION`, a subquery and a blocklisted table. `'` (values) and
+  back-ticks (identifiers) cover everything a diagnostic SELECT needs. A double quote INSIDE a literal
+  is untouched, so JSON values are unaffected.
+- Two older defects of the same kind: comments were stripped BEFORE literals were found, truncating an
+  ordinary value containing `#` or `--`; and `--` was read as a comment regardless of what followed,
+  though MySQL requires whitespace after it — in `WHERE a = 1--b`, `b` is a COLUMN, and deleting it hid
+  a reference from the masked-column scan.
+- **Control bytes are refused outright** (C0 except tab/newline/CR, plus `0x7F`), by a byte scan that
+  runs before any parsing — the defence under the regex-based ones must not itself be a regex. MySQL
+  ends `--` on "whitespace or a control character", and `0x7F` counted for the server but not for this
+  scanner (found with a 256-byte differential sweep). One byte of drift was a full bypass: an apostrophe
+  inside what MySQL treats as a comment opens a LITERAL here, which then runs across newlines and blanks
+  the SQL between two of them — `… --<DEL>'\nUNION SELECT payload FROM sessions --<DEL>'` hid a UNION
+  over a blocklisted table from every scan while the server executed it.
+
+### Added — `read_query` may filter on a `filterable` masked column
+`count_rows` took this relaxation in 0.3.4; `read_query` could not, because its guard scanned `WHERE`
+and `ORDER BY` as one tail and `ORDER BY <masked>` must stay refused. The tail is now split, and only
+the `WHERE` half is ever relaxed.
+- `WHERE` accepts the same three shapes `count_rows` does, vetted by the same `MaskedPredicateGuard` —
+  one implementation of the policy, so the two tools cannot drift apart.
+- **`ORDER BY` / `GROUP BY` / `HAVING` take no exemption at all.** Filterability is an argument about
+  equality against a value the caller already holds; ordering by a hidden value discloses that value's
+  order across every row returned, and grouping discloses its cardinality. No per-column opt-in makes
+  those safe.
+- What this adds over `count_rows` is the ROW: the operator holding a code from a customer's ticket
+  gets the record it belongs to, not just how many rows carry it. That is also the added disclosure, so
+  the value is redacted from the audit trail — across the WHOLE statement, since a value repeated
+  outside the `WHERE` clause (`ORDER BY note = 'S'`) is outside it by construction — and the columns
+  asked about are recorded in `masked_predicate`, the same field `count_rows` writes. Note the limit of
+  what that redaction is: against a HOSTILE caller it was never a boundary (anyone may write arbitrary
+  text into a literal); it keeps the honest, accidental case from turning the audit table into another
+  place the secret lives.
+- **An upgrade changes no behaviour** unless a project has already opted a column into
+  `masking.filterable`.
+
 ## [0.3.4] - 2026-07-30
 
 ### Added — visibility and filterability are no longer the same decision

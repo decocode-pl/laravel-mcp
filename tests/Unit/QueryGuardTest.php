@@ -244,31 +244,121 @@ it('returns null when the source table is ambiguous or absent (deny-on-doubt)', 
     'comma join'      => ['SELECT * FROM customers, orders'],
     'no from'         => ['SELECT 1'],
     'show'            => ['SHOW TABLES'],
-    'explain'         => ['EXPLAIN SELECT * FROM customers'],
+    'describe table'  => ['DESCRIBE customers'],
 ]);
 
-// ---- filterClauses: WHERE/ORDER tail for the oracle guard (0.3.3) ---------
-
-it('isolates the filter/sort tail of a SELECT', function (string $sql, string $expected) {
-    expect($this->guard->filterClauses($sql))->toBe($expected);
+it('resolves the table a plan is built over (EXPLAIN oracle regression)', function (string $sql) {
+    // Until 0.3.5 this returned null for the whole EXPLAIN family, so `shouldMask()` was
+    // asked WITHOUT a table and a column masked only via `table_patterns` read as unmasked
+    // — the tail guard then waved the plan through, while MySQL answered the WHERE during
+    // optimisation (`no matching row in const table` on a miss, a row estimate for a LIKE
+    // prefix). Resolving the table is what puts the plan back under the same guard.
+    expect($this->guard->singleTableFrom($sql))->toBe('customers');
 })->with([
-    'where'            => ["SELECT id FROM t WHERE email LIKE 'a%'", "where email like ''"],
-    'order by'         => ['SELECT id FROM t ORDER BY pesel', 'order by pesel'],
-    'group + having'   => ['SELECT city FROM t GROUP BY city HAVING count(*) > 1', 'group by city having count(*) > 1'],
-    'where + order'    => ['SELECT id FROM t WHERE id = 1 ORDER BY name', 'where id = 1 order by name'],
-    'no filter clause' => ['SELECT * FROM customers', ''],
-    'limit only'       => ['SELECT * FROM customers LIMIT 10', ''],
+    'explain'  => ['EXPLAIN SELECT * FROM customers'],
+    'describe' => ['DESCRIBE SELECT id FROM customers WHERE id = 1'],
 ]);
+
+it('refuses everything after an EXPLAIN except a SELECT or a plain DESCRIBE', function (string $sql) {
+    // ANALYZE executes the query; FORMAT=JSON/TREE report more of the plan than these
+    // checks can inspect. The first cut keyed this refusal on the word `select` being
+    // present but not leading, which read as "a modifier is in the way" and missed the
+    // explainable statements that contain no SELECT at all: `TABLE t ORDER BY c` (MySQL
+    // 8.0.19+) fell straight through unguarded — verified on 8.4.10, where the server runs
+    // all three TABLE variants. Naming what is ALLOWED cannot miss a keyword nobody
+    // thought of; naming what is refused already did.
+    expect(fn () => $this->guard->guardProjection($sql))
+        ->toThrow(QueryGuardException::class, 'Only `EXPLAIN SELECT');
+})->with([
+    'analyze' => ['EXPLAIN ANALYZE SELECT id FROM customers'],
+    'format json' => ['EXPLAIN FORMAT=JSON SELECT id FROM customers'],
+    'format tree' => ['EXPLAIN FORMAT=TREE SELECT id FROM customers'],
+    'table statement' => ['EXPLAIN TABLE customers ORDER BY name'],
+    'analyze table' => ['EXPLAIN ANALYZE TABLE customers ORDER BY name'],
+    'format json table' => ['EXPLAIN FORMAT=JSON TABLE customers ORDER BY name'],
+    'for connection' => ['EXPLAIN FOR CONNECTION 42'],
+    // No ORDER BY, so nothing but the allow-list itself can refuse these. The first cut
+    // accepted them: it allowed "one or two identifiers" for the DESCRIBE form, and a
+    // KEYWORD is an identifier to a pattern — so `TABLE customers` read as table `table`,
+    // column `customers`. The datasets above all carried ORDER BY and so passed for the
+    // wrong reason, which is how this survived the first fix.
+    'bare table statement' => ['EXPLAIN TABLE customers'],
+    'describe table statement' => ['DESCRIBE TABLE customers'],
+    'desc table statement' => ['DESC TABLE customers'],
+]);
+
+it('still allows a plain DESCRIBE of a table', function (string $sql) {
+    // The one non-SELECT form kept: ONE bare identifier, so it carries no predicate, sort
+    // or projection, discloses no row, and the blocklist covers the table it names.
+    // The column form (`DESCRIBE t c`) is deliberately NOT accepted — two tokens cannot be
+    // told apart from `<keyword> <argument>` by a pattern. schema_describe covers it.
+    $this->guard->guardProjection($sql);
+
+    expect(true)->toBeTrue();
+})->with([
+    'describe table' => ['DESCRIBE customers'],
+    'desc table' => ['DESC customers'],
+    'back-quoted' => ['DESCRIBE `customers`'],
+]);
+
+// ---- filterRegions: WHERE vs ORDER/GROUP/HAVING (0.3.5, split of 0.3.3's tail) ----
+
+/**
+ * The WHERE region's masked text, trimmed — the reading the tools scan. Literal CONTENT
+ * is blanked to spaces (length-preserving), so `'a%'` reads as `'  '`.
+ */
+function whereRegion(Decocode\LaravelMcp\Security\QueryGuard $guard, string $sql): ?string
+{
+    $where = $guard->filterRegions($sql)['where'];
+
+    return $where === null ? null : trim($where['masked']);
+}
+
+it('separates the WHERE region from the sort/group region', function (string $sql, ?string $where, string $sort) {
+    $regions = $this->guard->filterRegions($sql);
+
+    expect(whereRegion($this->guard, $sql))->toBe($where);
+    expect($regions['sort'])->toBe($sort);
+})->with([
+    'where'            => ["SELECT id FROM t WHERE email LIKE 'a%'", "email like '  '", ''],
+    'order by'         => ['SELECT id FROM t ORDER BY pesel', null, 'order by pesel'],
+    'group + having'   => ['SELECT city FROM t GROUP BY city HAVING count(*) > 1', null, 'group by city  having count(*) > 1'],
+    'where + order'    => ['SELECT id FROM t WHERE id = 1 ORDER BY name', 'id = 1', 'order by name'],
+    'no filter clause' => ['SELECT * FROM customers', null, ''],
+    'limit only'       => ['SELECT * FROM customers LIMIT 10', null, 'limit 10'],
+]);
+
+it('keeps ORDER BY out of the relaxable WHERE region even when both are present', function () {
+    // The whole point of the split: a filterable column may be tested in the WHERE half,
+    // but the ORDER BY half must stay under the blanket refusal. If ORDER BY ever landed
+    // inside the WHERE region, the predicate guard would vet it as a term and an order
+    // oracle would become reachable.
+    $regions = $this->guard->filterRegions("SELECT id FROM t WHERE voucher_code = 'x' ORDER BY voucher_code");
+
+    expect($regions['where']['masked'])->not->toContain('order by');
+    expect($regions['sort'])->toBe('order by voucher_code');
+});
 
 it('does not mistake a clause keyword inside a string literal for a real clause', function () {
-    // The literal 'order by x' must be stripped, so the tail starts at the real WHERE.
-    expect($this->guard->filterClauses("SELECT id FROM t WHERE note = 'order by x'"))
-        ->toBe("where note = ''");
+    // The literal 'order by x' must be blanked, so the only clause is the real WHERE.
+    $regions = $this->guard->filterRegions("SELECT id FROM t WHERE note = 'order by x'");
+
+    expect(trim($regions['where']['masked']))->toBe("note = '          '");
+    expect($regions['sort'])->toBe('');
 });
 
 it('does not mistake a back-ticked table named after a clause keyword for a clause', function () {
     // `order` in back-ticks is the table, not an ORDER clause: no filter tail here.
-    expect($this->guard->filterClauses('SELECT * FROM `order`'))->toBe('');
+    expect($this->guard->filterRegions('SELECT * FROM `order`'))
+        ->toBe(['where' => null, 'sort' => '']);
+});
+
+it('refuses a query with more than one WHERE region', function () {
+    // A single SELECT has one WHERE; a second means the tail did not parse the way the
+    // split assumes, and vetting one predicate while another goes unvetted is the hole
+    // this must not leave.
+    expect(fn () => $this->guard->filterRegions('SELECT id FROM t WHERE a = 1 WHERE b = 2'))
+        ->toThrow(QueryGuardException::class, 'more than one WHERE');
 });
 
 it('isolates the DISTINCT projection (cardinality oracle guard)', function (string $sql, ?string $expected) {
@@ -294,21 +384,33 @@ it('detects a positional ORDER BY / GROUP BY (deny-on-doubt oracle)', function (
     'integer only in LIMIT'     => ['SELECT id FROM t LIMIT 2', false],
     'integer only in WHERE'     => ['SELECT id FROM t WHERE id = 2 ORDER BY name', false],
     'no sort clause'            => ['SELECT * FROM customers', false],
+    // The clause-keyword list used here and the one used by filterRegions() were written
+    // separately and disagreed: this one did not know `procedure`/`lock`, so the sort clause
+    // ran past its own end and the bare `2` stopped being the last term — a positional sort
+    // went unseen. It was survivable only because enforceLimit() appends LIMIT after a
+    // locking clause, which MySQL rejects; a defence resting on the order two unrelated
+    // methods build a string in. Both now read one shared list.
+    'position before lock clause'      => ['SELECT id, x FROM t ORDER BY 2 LOCK IN SHARE MODE', true],
+    'position before procedure clause' => ['SELECT id, x FROM t ORDER BY 2 PROCEDURE ANALYSE()', true],
 ]);
 
 it('captures a clause with no space around the keyword (oracle bypass regression)', function (string $sql, string $expected) {
     // MySQL needs no space AFTER the keyword (`WHERE(...)`) nor BEFORE it after a
     // closing back-tick (`` `t`WHERE ``). Either gap once produced an empty tail and
     // let a masked-column reference slip past the oracle guard — both must be caught.
-    expect($this->guard->filterClauses($sql))->toBe($expected);
+    // The masked column must end up in ONE of the two regions, never in neither.
+    $regions = $this->guard->filterRegions($sql);
+    $scanned = trim(($regions['where']['masked'] ?? '').' '.$regions['sort']);
+
+    expect($scanned)->toContain($expected);
 })->with([
-    'where(' => ["SELECT id FROM customers WHERE(email LIKE 'a%')", "where(email like '')"],
+    'where(' => ["SELECT id FROM customers WHERE(email LIKE 'a%')", 'email like'],
     'having(' => ['SELECT id FROM customers HAVING(email > 0)', 'having(email > 0)'],
-    'where( then order' => ["SELECT id FROM customers WHERE(email='x') ORDER BY id", "where(email='') order by id"],
-    'back-tick table then where' => ["SELECT id FROM `customers`WHERE email = 'x'", "where email = ''"],
+    'where( then order' => ["SELECT id FROM customers WHERE(email='x') ORDER BY id", 'order by id'],
+    'back-tick table then where' => ["SELECT id FROM `customers`WHERE email = 'x'", 'email ='],
     'back-tick table then order by' => ['SELECT id FROM `agents`ORDER BY api_token', 'order by api_token'],
     // A FROM suffix ends in `)`, and MySQL needs no space before the clause keyword.
-    'use index then where'  => ["SELECT * FROM users USE INDEX(PRIMARY)WHERE pesel = '1'", "where pesel = ''"],
+    'use index then where'  => ["SELECT * FROM users USE INDEX(PRIMARY)WHERE pesel = '1'", 'pesel ='],
     'force index then order' => ['SELECT * FROM users FORCE INDEX(idx)ORDER BY email', 'order by email'],
-    'partition then where'  => ["SELECT * FROM users PARTITION(p0)WHERE pesel = '1'", "where pesel = ''"],
+    'partition then where'  => ["SELECT * FROM users PARTITION(p0)WHERE pesel = '1'", 'pesel ='],
 ]);

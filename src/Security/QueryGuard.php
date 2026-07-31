@@ -34,6 +34,36 @@ class QueryGuard
      */
     private const ALLOWED_STARTS = ['select', 'with', 'show', 'desc', 'explain'];
 
+    /**
+     * Statement prefixes that wrap a SELECT without changing which rows it selects.
+     *
+     * They must be stripped before ANY guard reads the statement, because every one of
+     * those guards asks "is this a SELECT, and over which table" — and answered "no" for
+     * `EXPLAIN SELECT …`, which quietly disabled the whole projection/oracle layer for it.
+     * MySQL still runs the SELECT's WHERE during optimisation and reports what it found:
+     * measured on 8.4.10, an exact hit plans as `type=const, rows=1` while a miss plans as
+     * `Extra=no matching row in const table`, and `LIKE 'aa%'` vs `LIKE 'qq%'` estimate 100
+     * rows vs 1. That is a boolean oracle and a prefix oracle over a column masked only
+     * per-table — the same class as the WHERE oracle, reached through a keyword.
+     *
+     * @var list<string>
+     */
+    private const PLAN_PREFIXES = ['explain', 'describe', 'desc'];
+
+    /**
+     * Every keyword that ends a clause, as ONE alternation shared by the scanners that need
+     * to know where a clause stops.
+     *
+     * There used to be two hand-written lists, and they disagreed: the clause split knew
+     * `procedure` and `lock`, the positional-sort check did not — so
+     * `ORDER BY 2 LOCK IN SHARE MODE` isolated a clause that ran past the end of the sort
+     * and the bare `2` was no longer the last term, i.e. a positional sort went unseen. That
+     * was survivable only because `enforceLimit()` appends `LIMIT n` AFTER the locking
+     * clause, which MySQL rejects as a syntax error — a defence resting on the order two
+     * unrelated methods happen to build a string in. One list cannot disagree with itself.
+     */
+    private const CLAUSE_KEYWORDS = 'where|having|group\s+by|order\s+by|limit|offset|procedure|into|for|lock|window';
+
     public function validate(string $sql): void
     {
         $this->assertNoExecutableComments($sql);
@@ -48,20 +78,17 @@ class QueryGuard
             throw new QueryGuardException('Only a single statement is allowed.');
         }
 
-        // Collapse whitespace so multi-word phrases like "into  outfile"
-        // (padded with extra spaces/tabs/newlines) cannot slip past the matcher.
-        $lower = strtolower(Pcre::replace('/\s+/', ' ', $sql));
+        // Literal content blanked (so a legit value like `WHERE action = 'delete'` does not
+        // trip the keyword scan) and whitespace collapsed, so multi-word phrases like
+        // "into  outfile" padded with extra spaces/tabs/newlines cannot slip past it.
+        $lower = $this->normalize($sql);
 
         if (! $this->startsWithAllowed($lower)) {
             throw new QueryGuardException('Only read queries (SELECT/WITH/SHOW/DESCRIBE/EXPLAIN) are allowed.');
         }
 
-        // Scan FORBIDDEN keywords on the SQL with string literals stripped, so a
-        // legit literal value (e.g. WHERE action = 'delete') does not trip them.
-        $lowerNoStrings = $this->stripStringLiterals($lower);
-
         foreach (self::FORBIDDEN as $keyword) {
-            if ($this->containsKeyword($lowerNoStrings, $keyword)) {
+            if ($this->containsKeyword($lower, $keyword)) {
                 throw new QueryGuardException("Forbidden keyword detected: {$keyword}");
             }
         }
@@ -101,7 +128,10 @@ class QueryGuard
     {
         $this->assertNoExecutableComments($sql);
 
-        $lower = $this->normalize($sql);
+        // An `EXPLAIN`/`DESCRIBE` wrapper is stripped so everything below inspects the
+        // SELECT it wraps. Without this the method returned early on the "not a SELECT"
+        // test and left the plan path unguarded (see PLAN_PREFIXES).
+        $lower = $this->planStatement($this->normalize($sql));
 
         if (str_starts_with($lower, 'with ') || $lower === 'with') {
             throw new QueryGuardException('CTEs (WITH) are not supported by read_query; inline them as subqueries.');
@@ -216,35 +246,6 @@ class QueryGuard
     }
 
     /**
-     * The filter/sort tail of a SELECT: everything from the first WHERE / GROUP /
-     * HAVING / ORDER keyword to the end. This is the region where referencing a
-     * masked column turns the result into an existence/order oracle
-     * (`WHERE api_token LIKE 'ab%'`, `ORDER BY pesel`), so read_query scans it the
-     * way count_rows scans its WHERE fragment. Returns '' when there is no such
-     * clause (`SELECT * FROM t`).
-     *
-     * MySQL requires no whitespace to delimit a clause keyword — it is a token on its
-     * own however it abuts its neighbours. A naive `\s`-anchored match leaks whenever
-     * the keyword touches a non-space separator:
-     *   - after the keyword: `WHERE(email LIKE 'a%')` (paren, no space)
-     *   - before it: `` `users`WHERE `` (closing back-tick), `USE INDEX(x)WHERE`,
-     *     `PARTITION(p)WHERE` (closing paren of a FROM suffix)
-     * So BOTH boundaries are word boundaries `\b`, not `\s`: `\b` matches the edge
-     * between the keyword and ANY non-word char (space, `` ` ``, `(`, `)`, `,`) or the
-     * string end, closing the whole separator class in one rule rather than patching
-     * one character at a time.
-     *
-     * Back-ticks are still replaced with spaces first (a back-ticked column in the
-     * tail is then scanned as a bare identifier), and GROUP/ORDER require their `BY`,
-     * so a back-ticked table named after a clause keyword (`` `order` ``) is not read
-     * as one. WHERE/HAVING have no BY; a table literally named `where` would only
-     * widen the scanned tail (deny-on-doubt, never narrower).
-     *
-     * Operates on comment/string-stripped SQL, so a literal like
-     * `WHERE note = 'order by x'` is not mistaken for a clause. LIMIT / OFFSET are
-     * excluded: enforceLimit guarantees they carry only integers.
-     */
-    /**
      * Reject any subquery `(SELECT …)` anywhere in the SQL. A subquery in FROM carries
      * its own uninspected projection (`FROM (SELECT password AS x …) t` renames PII past
      * the masker); a subquery in a WHERE fragment queries ANOTHER table, but the oracle
@@ -261,18 +262,122 @@ class QueryGuard
         }
     }
 
-    public function filterClauses(string $sql): string
+    /**
+     * Split a SELECT's filter/sort tail into the WHERE region and everything else.
+     *
+     * Until 0.3.5 this was ONE region — everything from the first WHERE/GROUP/HAVING/ORDER
+     * keyword to the end — scanned with a single blanket rule: no masked column anywhere in
+     * it. That rule cannot be relaxed as a whole, because the two halves leak differently.
+     * A WHERE that tests a high-entropy value for equality discloses one bit the caller
+     * already holds; `ORDER BY <masked>` or `GROUP BY <masked>` discloses the value's
+     * ORDER or CARDINALITY across every row, which no per-column opt-in can make safe. So
+     * the regions are separated first, and only the WHERE one is ever relaxed.
+     *
+     * Coverage is by CONSTRUCTION rather than by two independent patterns: the tail is cut
+     * at clause keywords, each piece running from one keyword to the START of the next, so
+     * the pieces tile the tail exactly and every byte lands in one region. Two patterns
+     * written separately could each look right and still leave a gap between them — and a
+     * gap in the scanned tail is precisely how an oracle guard switches itself off.
+     *
+     * MySQL requires no whitespace to delimit a clause keyword — it is a token on its own
+     * however it abuts its neighbours. A naive `\s`-anchored match leaks whenever the
+     * keyword touches a non-space separator:
+     *   - after the keyword: `WHERE(email LIKE 'a%')` (paren, no space)
+     *   - before it: `` `users`WHERE `` (closing back-tick), `USE INDEX(x)WHERE`,
+     *     `PARTITION(p)WHERE` (closing paren of a FROM suffix)
+     * So BOTH boundaries are word boundaries `\b`, not `\s`: `\b` matches the edge between
+     * the keyword and ANY non-word char (space, `(`, `)`, `,`) or the string end, closing
+     * the whole separator class in one rule rather than patching one character at a time.
+     *
+     * GROUP/ORDER require their `BY`, so a back-quoted table named after a clause keyword
+     * (`` `order` ``) is not read as one. WHERE/HAVING have no BY; a table literally named
+     * `where` would only add a spurious region boundary, which widens what is scanned
+     * strictly (deny-on-doubt, never narrower) — and more than one WHERE region is refused
+     * outright below.
+     *
+     * Offsets index the SQL the caller passed in, byte for byte, because SqlQuoteScanner's
+     * mask is length-preserving. That is what lets read_query hand the RAW where-clause to
+     * the predicate guard (which needs the real literals to vet and to redact) while the
+     * scanning here happens on text where no literal can be mistaken for a keyword.
+     *
+     * `where` locates the WHERE clause BODY in $sql and carries its masked reading (null
+     * when there is no WHERE); `sort` is the remaining tail, masked, for the blanket
+     * masked-column scan.
+     *
+     * @return array{where: ?array{offset: int, length: int, masked: string}, sort: string}
+     *
+     * @throws QueryGuardException
+     */
+    public function filterRegions(string $sql): array
     {
-        $lower = $this->normalize($sql, neutralizeBackticks: true);
+        $mask = $this->maskPreservingOffsets($sql);
 
-        $found = preg_match('/\b(where|having|group\s+by|order\s+by)\b.*$/s', $lower, $m);
+        $found = preg_match_all(
+            '/\b('.self::CLAUSE_KEYWORDS.')\b/',
+            $mask,
+            $matches,
+            PREG_OFFSET_CAPTURE
+        );
 
-        // An engine failure here would return '' — "this SELECT has no filter/sort tail" —
-        // and the masked-column scan that reads this tail would then have nothing to look
-        // at. That is the oracle guard switching itself off, so it refuses instead.
+        // An engine failure would report "no clauses at all", which reads as "this SELECT has
+        // no filter/sort tail" — the oracle guard switching itself off on the query best able
+        // to blow the engine up. Refuse instead.
         Pcre::assertNoError();
 
-        return $found === 1 ? trim($m[0]) : '';
+        if ($found === 0) {
+            return ['where' => null, 'sort' => ''];
+        }
+
+        $tailStart = $matches[0][0][1];
+        $whereRegions = [];
+        $sortPieces = [];
+        $covered = 0;
+
+        foreach ($matches[0] as $index => [$keyword, $offset]) {
+            // A clause runs to the start of the next clause keyword, or to the end.
+            $end = $matches[0][$index + 1][1] ?? strlen($mask);
+            $bodyStart = $offset + strlen($keyword);
+
+            if ($matches[1][$index][0] === 'where') {
+                $whereRegions[] = [
+                    'offset' => $bodyStart,
+                    'length' => $end - $bodyStart,
+                    'masked' => substr($mask, $bodyStart, $end - $bodyStart),
+                ];
+            } else {
+                // The keyword itself goes with the piece: `order by` must stay visible to
+                // whoever reads this region, and dropping it would hide which clause a
+                // masked column was found in.
+                $sortPieces[] = substr($mask, $offset, $end - $offset);
+            }
+
+            $covered += $end - $offset;
+        }
+
+        // Backstop for a FUTURE edit to the loop above, not a live check: as written the
+        // pieces tile the tail (each ends where the next begins), so this sum telescopes
+        // and the condition cannot fire today — no test can reach it, and claiming
+        // otherwise would be the kind of docblock this package keeps getting bitten by.
+        // It earns its place only if someone later adds a branch that skips a piece.
+        if ($covered !== strlen($mask) - $tailStart) {
+            throw new QueryGuardException('The query could not be analysed and was refused.');
+        }
+
+        // A single SELECT has one WHERE. A second one means the tail did not parse the way
+        // this method assumes (for instance a column back-quoted as `` `where` ``), and
+        // vetting one predicate while another goes unvetted is exactly the shape of hole
+        // this split has to avoid.
+        if (count($whereRegions) > 1) {
+            throw new QueryGuardException(
+                'The query has more than one WHERE clause and was refused (it cannot be '
+                .'analysed unambiguously).'
+            );
+        }
+
+        return [
+            'where' => $whereRegions[0] ?? null,
+            'sort' => trim(implode(' ', $sortPieces)),
+        ];
     }
 
     /**
@@ -282,14 +387,14 @@ class QueryGuard
      * cardinality oracle: `SELECT DISTINCT password FROM users` returns one row per
      * distinct secret, so row_count leaks how many distinct values exist (and, filtered
      * by a non-masked WHERE, their distribution). This is the same leak that
-     * `GROUP BY <masked>` already refuses via filterClauses — DISTINCT is the sister
+     * `GROUP BY <masked>` already refuses via filterRegions — DISTINCT is the sister
      * path, so read_query scans this projection through the oracle guard too. A plain
      * (non-DISTINCT) projection is safe: row_count is the table size, independent of
      * the masked value, and each row is masked individually.
      */
     public function distinctProjection(string $sql): ?string
     {
-        $lower = $this->normalize($sql);
+        $lower = $this->planStatement($this->normalize($sql));
 
         if (! str_starts_with($lower, 'select ')) {
             return null;
@@ -313,17 +418,17 @@ class QueryGuard
      * cannot see it — yet MySQL still orders/groups by the real, possibly masked
      * column, leaking its ordering. read_query refuses positional sorts
      * (deny-on-doubt); sort by an explicit column name, which the oracle guard can
-     * vet. Operates on the same normalized, back-tick-neutralised SQL as
-     * filterClauses. Each ORDER/GROUP BY clause is isolated up to the next clause
-     * keyword (so a `LIMIT 2` is never mistaken for a position), split on commas,
-     * and any bare-integer term (optionally ASC/DESC) trips it.
+     * vet. Operates on the same normal form as filterRegions(). Each ORDER/GROUP BY
+     * clause is isolated up to the next clause keyword (so a `LIMIT 2` is never
+     * mistaken for a position), split on commas, and any bare-integer term
+     * (optionally ASC/DESC) trips it.
      */
     public function hasPositionalSort(string $sql): bool
     {
-        $lower = $this->normalize($sql, neutralizeBackticks: true);
+        $lower = $this->normalize($sql);
 
         $found = preg_match_all(
-            '/\b(?:order|group)\s+by\s+(.+?)(?=\s+(?:where|having|order\s+by|group\s+by|limit|offset|for|into|window)\b|$)/',
+            '/\b(?:order|group)\s+by\s+(.+?)(?=\s+(?:'.self::CLAUSE_KEYWORDS.')\b|$)/',
             $lower,
             $clauses
         );
@@ -453,7 +558,12 @@ class QueryGuard
      */
     public function singleTableFrom(string $sql): ?string
     {
-        $lower = $this->normalize($sql);
+        // The EXPLAIN wrapper is stripped first: the table a plan is built over is the one
+        // whose per-table masking rules decide whether its WHERE is an oracle. Returning
+        // null here (as it did before 0.3.5) meant `shouldMask()` was asked WITHOUT a table,
+        // so a column masked only via `table_patterns` looked unmasked and the tail guard
+        // waved the plan through.
+        $lower = $this->planStatement($this->normalize($sql));
 
         // Only a plain SELECT surfaces row data that maskRow() will process.
         if (! str_starts_with($lower, 'select ')) {
@@ -537,8 +647,7 @@ class QueryGuard
 
     private function hasMultipleStatements(string $sql): bool
     {
-        $withoutStrings = $this->stripStringLiterals($sql);
-        $withoutTrailing = rtrim($withoutStrings, "; \t\n\r");
+        $withoutTrailing = rtrim($this->maskPreservingOffsets($sql), "; \t\n\r");
 
         return str_contains($withoutTrailing, ';');
     }
@@ -551,14 +660,12 @@ class QueryGuard
      * single-table SQL. Example: `SELECT * FROM orders o` then a bang-comment holding
      * `JOIN customers c ON ...` reads as one table here, but MySQL joins customers and
      * leaks its PII past table-qualified masking. Reject the marker outright —
-     * read_query never needs version-gated SQL. Scans the RAW bytes, before any
-     * stripComments() — and WITHOUT stripping string literals first: literal
-     * stripping assumes backslash escaping, but under sql_mode=NO_BACKSLASH_ESCAPES
-     * MySQL pairs quotes differently, so a crafted literal could hide the marker
-     * from the stripper yet have MySQL execute it (SECURITY-002). A raw byte scan
-     * closes that regardless of quote pairing; a legitimate value literally
-     * containing the marker is vanishingly rare in diagnostic SELECTs, so
-     * deny-on-doubt is the safe trade.
+     * read_query never needs version-gated SQL. Scans the RAW bytes, before any parsing at
+     * all — deliberately not through SqlQuoteScanner, even though that now refuses the
+     * mode-dependent quoting this used to guard against on its own (SECURITY-002). The
+     * marker is a directive to the SERVER, so the only reading that cannot be argued with
+     * is "these three bytes are present anywhere". A legitimate value literally containing
+     * it is vanishingly rare in diagnostic SELECTs, so deny-on-doubt is the safe trade.
      */
     private function assertNoExecutableComments(string $rawSql): void
     {
@@ -568,38 +675,100 @@ class QueryGuard
     }
 
     /**
-     * The shared normal form the clause/projection scanners read: comments stripped,
-     * string literals blanked, whitespace collapsed to single spaces, lower-cased.
-     * `$neutralizeBackticks` additionally turns back-ticks into spaces so a keyword
-     * abutting a closing back-tick (`` `t`WHERE ``) is still delimited — needed by the
-     * clause matchers (filterClauses / hasPositionalSort), not by the ones that only
-     * read the first identifier (guardProjection / singleTableFrom / distinctProjection).
+     * The shared normal form the clause/projection scanners read: comments and string
+     * literal CONTENT blanked, back-quoted identifiers reduced to the bare names they
+     * quote, whitespace collapsed to single spaces, lower-cased.
+     *
+     * Collapsing whitespace is what multi-word matching needs (`into  outfile`) and what
+     * makes offsets meaningless, so anything that has to CUT the original reads
+     * maskPreservingOffsets() instead. Both come from the same scanner, so the two cannot
+     * disagree about where a literal is.
      */
-    private function normalize(string $sql, bool $neutralizeBackticks = false): string
+    private function normalize(string $sql): string
     {
-        $cleaned = $this->stripStringLiterals(trim($this->stripComments($sql)));
+        return Pcre::replace('/\s+/', ' ', trim($this->maskPreservingOffsets($sql)));
+    }
 
-        if ($neutralizeBackticks) {
-            $cleaned = str_replace('`', ' ', $cleaned);
+    /**
+     * The statement an `EXPLAIN` / `DESCRIBE` wraps, or the input unchanged when there is
+     * no such wrapper. Takes ALREADY-normalised SQL.
+     *
+     * What follows the wrapper is an ALLOW-LIST of two forms, and everything else is
+     * refused. The first cut keyed the refusal on the word `select` being present but not
+     * leading — which reads as "a modifier is in the way", and misses the whole family of
+     * explainable statements that contain no SELECT at all. MySQL 8.0.19+ has
+     * `TABLE t [ORDER BY c]`, so `EXPLAIN ANALYZE TABLE orders ORDER BY voucher_code`
+     * carried no `select`, fell through unguarded, and skipped the projection guard, the
+     * single-table check, the table resolution masking depends on, the blanket refusal on
+     * `ORDER BY <masked>` and the forced LIMIT — for a statement `ANALYZE` actually
+     * EXECUTES (verified on 8.4.10: the server runs all three variants). Naming what is
+     * allowed cannot miss a keyword nobody thought of; naming what is refused already did.
+     *
+     * Allowed: `SELECT …` (unwrapped, then guarded exactly like a bare SELECT) and a plain
+     * `DESCRIBE <table> [<column>]`, which carries no SELECT, discloses no row and is
+     * covered by the blocklist. Refused: everything else — `ANALYZE` (executes),
+     * `FORMAT=JSON`/`TREE` (report more of the plan than these checks read), `TABLE`,
+     * `FOR CONNECTION`, and whatever a future MySQL adds.
+     *
+     * @throws QueryGuardException
+     */
+    private function planStatement(string $lower): string
+    {
+        foreach (self::PLAN_PREFIXES as $prefix) {
+            if (! Pcre::matches('/^'.$prefix.'\b/', $lower)) {
+                continue;
+            }
+
+            $statement = ltrim(substr($lower, strlen($prefix)));
+
+            if (str_starts_with($statement, 'select ') || $statement === 'select') {
+                return $statement;
+            }
+
+            // `DESCRIBE <table>`: ONE bare identifier and nothing else, so it cannot carry a
+            // predicate, a sort or a projection. Deliberately not "one or two identifiers"
+            // (which would also allow the column form): SQL keywords ARE identifiers to a
+            // pattern, so `DESCRIBE TABLE customers` read as table `table`, column
+            // `customers` — and `EXPLAIN TABLE t` is a different statement entirely, the one
+            // this allow-list exists to keep out. One token cannot be a keyword plus an
+            // argument. Column-level detail is what schema_describe is for.
+            if (Pcre::matches('/^`?[a-z_][a-z0-9_$]*`?$/', $statement)) {
+                return $statement;
+            }
+
+            throw new QueryGuardException(
+                'Only `EXPLAIN SELECT …` and a plain `DESCRIBE <table>` are supported. '
+                .'EXPLAIN ANALYZE runs the query, FORMAT=JSON/TREE report more of the plan than '
+                .'the guards can check, and other explainable statements (TABLE …) bypass them '
+                .'entirely. Explain the SELECT itself.'
+            );
         }
 
-        return strtolower(Pcre::replace('/\s+/', ' ', $cleaned));
+        return $lower;
     }
 
+    /**
+     * The same reading, byte-for-byte aligned with the input: every transformation maps one
+     * byte to one byte, so an offset here is the same offset in the caller's SQL. Used by
+     * the clause split, which locates a region in the mask and hands the RAW text of it to
+     * the predicate guard.
+     */
+    private function maskPreservingOffsets(string $sql): string
+    {
+        return strtolower(SqlQuoteScanner::mask($sql));
+    }
+
+    /**
+     * Comments blanked to spaces, everything else — literals included — untouched, so the
+     * result is still the caller's executable SQL at the caller's offsets.
+     *
+     * Delegated to the scanner rather than done with three regexes here: a comment cannot
+     * be found before literals are, and stripping `#`/`--` first truncated an ordinary
+     * value that contained one (`WHERE note = 'a#b'`), while reading `--` as a comment
+     * regardless of what follows deleted a real column reference in `WHERE a = 1--b`.
+     */
     private function stripComments(string $sql): string
     {
-        $sql = preg_replace('/\/\*.*?\*\//s', ' ', $sql) ?? $sql;   // /* ... */
-        $sql = preg_replace('/--[^\n]*/', ' ', $sql) ?? $sql;        // -- line
-        $sql = preg_replace('/#[^\n]*/', ' ', $sql) ?? $sql;         // # line
-
-        return $sql;
-    }
-
-    private function stripStringLiterals(string $sql): string
-    {
-        $sql = preg_replace("/'(?:[^'\\\\]|\\\\.)*'/", "''", $sql) ?? $sql;
-        $sql = preg_replace('/"(?:[^"\\\\]|\\\\.)*"/', '""', $sql) ?? $sql;
-
-        return $sql;
+        return SqlQuoteScanner::stripComments($sql);
     }
 }

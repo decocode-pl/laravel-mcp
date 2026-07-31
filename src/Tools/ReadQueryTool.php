@@ -6,6 +6,7 @@ namespace Decocode\LaravelMcp\Tools;
 
 use Decocode\LaravelMcp\Capabilities\Capability;
 use Decocode\LaravelMcp\Security\ColumnMasker;
+use Decocode\LaravelMcp\Security\MaskedPredicateGuard;
 use Decocode\LaravelMcp\Security\QueryGuard;
 use Decocode\LaravelMcp\Security\QueryGuardException;
 use Decocode\LaravelMcp\Security\TableBlocklist;
@@ -17,10 +18,24 @@ use Laravel\Mcp\Request;
  * Ad-hoc read-only SQL against the SELECT-only `mcp_ro` connection. Every query
  * passes: QueryGuard (SELECT-only, single statement, forced LIMIT) →
  * projection guard (no aliasing, so masking cannot be evaded) → table blocklist
- * → ColumnMasker (name-based + nested-JSON scrubbing) → audit.
+ * → oracle guard over the filter/sort tail → ColumnMasker (name-based +
+ * nested-JSON scrubbing) → audit.
  *
  * The hard read-only guarantee is the DB grant, not this code; these layers are
  * defence-in-depth on top of it.
+ *
+ * MASKED COLUMNS IN THE TAIL (0.3.5). The tail is split in two, because its halves
+ * leak differently. ORDER BY / GROUP BY / HAVING keeps the blanket refusal that has
+ * applied since 0.3.3: ordering or grouping by a hidden value discloses that value's
+ * order or cardinality across every row returned, which no per-column opt-in can make
+ * safe. The WHERE clause may reference a column the project listed in
+ * `masking.filterable`, vetted by the same MaskedPredicateGuard count_rows uses —
+ * full-value equality against a literal the caller already holds, nothing searchable.
+ *
+ * What this tool adds over count_rows is the ROW: the operator holding a voucher code
+ * from a customer's ticket gets the order it belongs to, not just how many rows carry
+ * it. That is the point, and it is also the added disclosure — so the value is redacted
+ * from the audit trail and the columns asked about are recorded as their own field.
  */
 class ReadQueryTool extends AbstractDiagnosticTool
 {
@@ -28,20 +43,22 @@ class ReadQueryTool extends AbstractDiagnosticTool
 
     protected string $description = 'Run a read-only SQL SELECT against the production database. '
         .'Only SELECT/SHOW/EXPLAIN are allowed, a LIMIT is enforced, blocked tables are refused, '
-        .'and sensitive columns (and nested JSON) are masked. Column aliasing is not allowed, and a '
-        .'WHERE / ORDER BY may not reference a masked column (filter on id, status or timestamps instead).';
+        .'and sensitive columns (and nested JSON) are masked. Column aliasing is not allowed. '
+        .'ORDER BY / GROUP BY may never reference a masked column; a WHERE may reference one only if '
+        .'the project marks it filterable, and then only as an equality against a value you already hold.';
 
     public function __construct(
         private QueryGuard $guard,
         private TableBlocklist $blocklist,
         private ColumnMasker $masker,
+        private MaskedPredicateGuard $predicateGuard,
     ) {}
 
     public function schema(JsonSchema $schema): array
     {
         return [
             'sql' => $schema->string()->required()
-                ->description('A single-table read-only statement: SELECT (no aliases/functions/CTEs/UNION/JOINs/subqueries/window functions/DISTINCT *), SHOW or EXPLAIN. WHERE and ORDER BY may not reference a masked column, and ORDER BY must name a column (not a position).'),
+                ->description('A single-table read-only statement: SELECT (no aliases/functions/CTEs/UNION/JOINs/subqueries/window functions/DISTINCT *), SHOW or EXPLAIN. Use \'single quotes\' for values and back-ticks for identifiers — a double quote outside a literal is refused, as is a backslash before a quote inside one (write \'\' instead). ORDER BY / GROUP BY may not reference a masked column and must name a column (not a position). A WHERE may reference a masked column only if the project marks it filterable, and then only as `col = \'value\'`, `col IN (\'a\',\'b\')` or `col IS [NOT] NULL` — schema_describe reports which columns qualify.'),
             'max_rows' => $schema->integer()
                 ->description('Optional row cap; clamped to the server maximum.'),
         ];
@@ -60,7 +77,15 @@ class ReadQueryTool extends AbstractDiagnosticTool
     protected function run(Request $request): array
     {
         $validated = $request->validate([
-            'sql' => ['required', 'string'],
+            // Capped since 0.3.5. The cap is NOT about the guards' own limits (a predicate on a
+            // masked column carries MaskedPredicateGuard::MAX_LENGTH); it is about what a comment
+            // now costs. Comments are blanked to spaces rather than removed, because the mask has
+            // to stay byte-aligned with the statement — so a megabyte of comment stays a megabyte
+            // of executed SQL and a megabyte of `mcp_audit_log`. Measured on this tree: 4 MB of
+            // comment took the guard chain 4.3 s and produced a 4 MB audit row. 64 KB is far above
+            // any honest diagnostic query (an IN list is bounded by MAX_VALUES = 50) and far below
+            // where either cost matters.
+            'sql' => ['required', 'string', 'max:65536'],
             'max_rows' => ['nullable', 'integer', 'min:1'],
         ]);
 
@@ -87,10 +112,54 @@ class ReadQueryTool extends AbstractDiagnosticTool
 
         // Refuse any way a masked column could influence the result set beyond the
         // (masked) projection value — before the query reaches the database.
-        $this->assertNoOracle($safeSql, $table);
+        $regions = $this->guard->filterRegions($safeSql);
+        $maskedPredicate = $this->assertNoOracle($safeSql, $table, $regions);
 
         $connection = (string) config('mcp.read.connection', 'mcp_ro');
         $this->prepareReadSession($connection);
+
+        // A predicate on a masked column was vetted assuming standard quoting. The scanner
+        // now refuses SQL whose literals are mode-dependent, so the guard no longer RESTS on
+        // the pin — but a session that could not be pinned is still an environment nobody
+        // established, so this one class of query is refused rather than run on it. An
+        // ordinary SELECT is unaffected: there the blanket masked-column refusal applies.
+        if ($maskedPredicate !== []) {
+            $this->assertSqlModePinned();
+        }
+
+        // Built BEFORE the query runs. The redaction can itself refuse (its scanners are
+        // regexes, and the statement reaching it is not length-capped the way a predicate
+        // fragment is), and computing it afterwards meant that refusal landed AFTER the
+        // query had already executed — the caller got an error, production got the query,
+        // and the trail got nothing. Since the trail is the compensating control for the
+        // whole `filterable` relaxation, "execute without a trace" is exactly the primitive
+        // it must not offer. Failing here costs a refusal instead.
+        //
+        // Redacts the WHOLE statement, not just the clause that was vetted: the redactor's
+        // last step drops any literal REPEATING a value a vetted term compared a masked
+        // column against, and that step can only see the text it is given. Handed just the
+        // WHERE clause, it left the value untouched wherever else it appeared
+        // (`HAVING status = 'S'`), which is outside the WHERE region by construction.
+        $audit = ['sql' => $maskedPredicate === []
+            ? $safeSql
+            : $this->predicateGuard->redactMaskedLiterals($safeSql, $maskedPredicate),
+        ];
+
+        // Recorded as its own field rather than left to be re-derived from the SQL text: with
+        // a credential-shaped column the trail is worth more than the refusal we deliberately
+        // did not make, so it has to be greppable without parsing SQL. Same field name as
+        // count_rows writes, so one query over the audit log answers "who asked about this
+        // column" across both tools. Added BEFORE the trail is declared — a failure path that
+        // records the statement but not which masked column it asked about answers the wrong
+        // half of the question.
+        if ($maskedPredicate !== []) {
+            $audit['masked_predicate'] = $maskedPredicate;
+        }
+
+        // Declared BEFORE the statement reaches the database, so a call that dies mid-flight
+        // still leaves a trail. A predicate can be made to fail exactly when it MATCHES, and
+        // without this the log recorded only the misses.
+        $this->recordAttempt($audit);
 
         $rows = DB::connection($connection)->select($safeSql);
 
@@ -105,7 +174,7 @@ class ReadQueryTool extends AbstractDiagnosticTool
                 'rows' => $masked,
             ],
             'row_count' => count($masked),
-            'audit_params' => ['sql' => $safeSql],
+            'audit_params' => $audit,
         ];
     }
 
@@ -116,20 +185,40 @@ class ReadQueryTool extends AbstractDiagnosticTool
      * ABOUT it (bit-by-bit via an existence oracle, or as a cardinality/order signal).
      * Runs on $safeSql (post-sanitize) before execution, so no probe reaches the DB.
      * $table is the resolved single source table, so per-table masking is honoured.
+     *
+     * Returns the filterable masked columns the WHERE clause was allowed to reference, so
+     * the caller can record them in the audit trail and redact their values.
+     *
+     * @param  array{where: ?array{offset: int, length: int, masked: string}, sort: string}  $regions
+     * @return list<string>
      */
-    private function assertNoOracle(string $safeSql, ?string $table): void
+    private function assertNoOracle(string $safeSql, ?string $table, array $regions): array
     {
-        // WHERE / HAVING / GROUP BY / ORDER BY that names a masked column: an existence
-        // or order oracle (`WHERE api_token LIKE 'ab%'`). count_rows guards its WHERE
-        // the same way.
-        if (($maskedRef = $this->masker->firstMaskedIdentifier(
-            $this->guard->filterClauses($safeSql),
-            $table
-        )) !== null) {
+        // ORDER BY / GROUP BY / HAVING that names a masked column: an order or cardinality
+        // oracle (`ORDER BY pesel` sorts every returned row by the hidden value). This half
+        // of the tail takes NO exemption — `masking.filterable` says a column may be asked
+        // ABOUT, one value at a time, which is an argument about equality on a high-entropy
+        // value and says nothing about disclosing the ordering of a whole result set.
+        if (($maskedRef = $this->masker->firstMaskedIdentifier($regions['sort'], $table)) !== null) {
             throw new QueryGuardException(
-                "A WHERE / ORDER BY condition may not reference the masked column [{$maskedRef}] "
-                .'(it would turn the result into an oracle for that value). Filter on non-masked '
-                .'columns (id, status, timestamps).'
+                "An ORDER BY / GROUP BY / HAVING clause may not reference the masked column "
+                ."[{$maskedRef}] (it would order or group the rows by the hidden value). Sort or "
+                .'group by non-masked columns (id, status, timestamps).'
+            );
+        }
+
+        $maskedPredicate = [];
+
+        // The WHERE clause is where a filterable column may appear — vetted by the same
+        // single entry point count_rows uses, so the policy (shape, boolean context, value
+        // cap, subqueries, injected clauses) cannot drift between the two tools. Consulted
+        // only when the clause actually names a masked column, so an ordinary filter keeps
+        // running exactly as before and does not inherit the predicate guard's own limits.
+        if ($regions['where'] !== null
+            && $this->masker->maskedIdentifiers($regions['where']['masked'], $table) !== []) {
+            $maskedPredicate = $this->predicateGuard->assertPredicate(
+                substr($safeSql, $regions['where']['offset'], $regions['where']['length']),
+                $table
             );
         }
 
@@ -166,6 +255,8 @@ class ReadQueryTool extends AbstractDiagnosticTool
                 );
             }
         }
+
+        return $maskedPredicate;
     }
 
     private function resolveMaxRows(mixed $requested): int

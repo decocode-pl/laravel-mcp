@@ -1,0 +1,342 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Decocode\LaravelMcp\Security;
+
+/**
+ * Decides where a statement's string literals, back-quoted identifiers and comments
+ * begin and end — WITHOUT assuming which quoting rules the server runs under.
+ *
+ * Every scanner in this package answers "does this SQL reference something we refuse",
+ * and every one of them first has to know which bytes are DATA and which are STRUCTURE.
+ * That reading used to be three independent regexes applied in sequence, and each one
+ * assumed the others had not already changed the text under it:
+ *
+ *  - literals were matched as `/'(?:[^'\\]|\\.)*'/`, correct only while `sql_mode`
+ *    excludes `NO_BACKSLASH_ESCAPES`. Under that mode MySQL pairs the quotes
+ *    differently, so a crafted value re-pairs the literals the scanners see and a masked
+ *    column can sit in a region none of them looks at — no shape is then checked at all.
+ *    `pinSqlMode()` closed the ENVIRONMENTAL half (the package pins its own session);
+ *    this closes the PARSER half, so the guards no longer rest on the pin succeeding;
+ *  - comments were stripped BEFORE literals were found, so an ordinary value containing
+ *    `#` or `--` had its statement truncated mid-literal (`WHERE note = 'a#b'`);
+ *  - and `--` was read as a comment unconditionally, though MySQL requires whitespace
+ *    after it: in `WHERE a = 1--b`, `b` is a COLUMN MySQL negates twice, while the strip
+ *    deleted it — hiding a masked column from the oracle guard.
+ *
+ * One left-to-right pass, the way any correct scanner works, removes all three: each byte
+ * belongs to exactly one region, decided once.
+ *
+ * AMBIGUITY IS REFUSED, NOT GUESSED AT. The statement is scanned TWICE, once under each
+ * escaping rule, and accepted only when both readings agree byte for byte. A statement
+ * whose literals mean different things in the two modes is ambiguous by definition.
+ * `'a''b'` (the doubled quote, which escapes in BOTH modes) is unaffected; only `\'`
+ * inside a literal, whose very extent is mode-dependent, is refused.
+ *
+ * BACK-QUOTED IDENTIFIERS ARE PARSED, NOT NEUTRALISED. Blanking every back-tick to a
+ * space without checking that they pair up reads the CONTENT of a quoted identifier as
+ * SQL structure: `` `voucher_code = 'a'` `` is ONE identifier to MySQL, but a scanner
+ * that just drops the back-ticks sees a vouched-for equality. That used to be survivable
+ * only because MySQL then failed the statement with "unknown column" — i.e. the safety
+ * rested on the SERVER, not on the guard. Here an identifier's extent is scanned like a
+ * literal's and its content must look like an identifier, so what is inside back-ticks
+ * can never be read as structure.
+ */
+final class SqlQuoteScanner
+{
+    /**
+     * Characters a back-quoted identifier may contain. Narrower than MySQL allows (which
+     * is very nearly anything): a diagnostic query has no need for a column named with a
+     * space or an operator, and every character excluded here is one that could otherwise
+     * be read as structure by a scanner further down. Deny on doubt.
+     */
+    private const IDENTIFIER_BODY = '/^[a-zA-Z0-9_$]+$/';
+
+    /**
+     * Bytes refused anywhere in the statement: C0 controls except tab/newline/CR, plus DEL.
+     *
+     * This is a byte scan, deliberately not a pattern — it is the defence that must hold
+     * when the ones built out of regexes are the thing under attack, so it cannot itself
+     * depend on the regex engine.
+     *
+     * It closes a CLASS rather than a byte. MySQL ends `--` with "whitespace or a control
+     * character", and an audit found the scanner's idea of that set was one byte narrower
+     * than the server's: `0x7F` starts a comment for MySQL but not here (measured with a
+     * 256-byte differential sweep against 8.4.10). The consequence is not "one byte of
+     * drift" — it is that an apostrophe sitting in what MySQL treats as a comment opens a
+     * LITERAL for the scanner, which then runs across newlines and blanks the real SQL in
+     * between. `… WHERE id=1 --<DEL>'\nUNION SELECT payload FROM sessions --<DEL>'` hid a
+     * UNION over a blocklisted table from every scan while the server executed it.
+     * Aligning the one byte would leave the next spelling; refusing control bytes outright
+     * means no such byte can steer the parse. A diagnostic SQL statement has no use for
+     * them, and tab/newline/CR — the only ones that are ordinary whitespace — stay allowed.
+     */
+    private const REFUSED_BYTES = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11"
+        ."\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f";
+
+    public const LITERAL = 'literal';
+
+    public const IDENTIFIER = 'identifier';
+
+    public const COMMENT = 'comment';
+
+    /**
+     * The length-PRESERVING normal form every structural scan reads: the content of each
+     * string literal blanked to spaces (its quotes kept, so a literal is still visibly a
+     * literal), each comment blanked entirely, and each back-quoted identifier's quotes
+     * turned into spaces while its name is kept (so `` `voucher_code` `` is scanned as the
+     * bare column it names).
+     *
+     * Length-preserving on purpose: an offset in the mask is the same offset in the SQL it
+     * came from, which is what lets a caller LOCATE a clause here and CUT it out of the
+     * original — instead of matching the original a second time with its own idea of where
+     * literals are. Two readings of one string is the drift this class exists to remove,
+     * so it is the only reading there is.
+     *
+     * @throws QueryGuardException when the two escaping rules disagree, a quote or comment
+     *                             is left open, or a back-quoted identifier is not one
+     */
+    public static function mask(string $sql): string
+    {
+        $masked = $sql;
+
+        foreach (self::assertUnambiguous($sql) as [$offset, $length, $kind]) {
+            if ($kind === self::IDENTIFIER) {
+                // Keep the name, blank the quotes: `` `abc` `` → ` abc `. The name has already
+                // been checked to be an identifier, so nothing inside can read as structure.
+                $masked[$offset] = ' ';
+                $masked[$offset + $length - 1] = ' ';
+
+                continue;
+            }
+
+            if ($kind === self::LITERAL) {
+                // Keep the quotes, blank the content: `'abc'` → `'   '`.
+                $masked = substr_replace($masked, str_repeat(' ', $length - 2), $offset + 1, $length - 2);
+
+                continue;
+            }
+
+            $masked = substr_replace($masked, str_repeat(' ', $length), $offset, $length);
+        }
+
+        return $masked;
+    }
+
+    /**
+     * The statement with COMMENTS blanked to spaces and everything else — literals
+     * included — left exactly as written. This is what gets executed, so it must still be
+     * the caller's SQL; blanking rather than deleting keeps every offset valid, so the
+     * mask above indexes the same bytes as the query that runs.
+     *
+     * @throws QueryGuardException
+     */
+    public static function stripComments(string $sql): string
+    {
+        $stripped = $sql;
+
+        foreach (self::assertUnambiguous($sql) as [$offset, $length, $kind]) {
+            if ($kind === self::COMMENT) {
+                $stripped = substr_replace($stripped, str_repeat(' ', $length), $offset, $length);
+            }
+        }
+
+        return $stripped;
+    }
+
+    /**
+     * Scan under both escaping rules and require them to agree; return the spans.
+     *
+     * Public so a caller that only needs the VERDICT (the predicate guard, which keeps its
+     * own collapsing for shape matching) can get it without also taking this class's normal
+     * form. The refusal is the point either way: once both readings agree, a backslash-
+     * assuming regex downstream is reading the same literals MySQL will.
+     *
+     * @return list<array{int, int, string}> [offset, length, kind]
+     *
+     * @throws QueryGuardException
+     */
+    public static function assertUnambiguous(string $sql): array
+    {
+        // Before any parsing: a byte scan, so the check that guards the parsers cannot fail
+        // the way they can. See REFUSED_BYTES for the class this closes.
+        if (strcspn($sql, self::REFUSED_BYTES) !== strlen($sql)) {
+            throw new QueryGuardException(
+                'The query contains a control character and was refused. Only tab, newline and '
+                .'carriage return are allowed as whitespace.'
+            );
+        }
+
+        $withEscapes = self::scan($sql, backslashEscapes: true);
+        $withoutEscapes = self::scan($sql, backslashEscapes: false);
+
+        if ($withEscapes === null || $withoutEscapes === null) {
+            throw new QueryGuardException(
+                'The query has an unterminated quote or comment and was refused. Close every '
+                ."string literal, back-quoted identifier and /* … */ comment (write ''  for a "
+                .'quote inside a literal).'
+            );
+        }
+
+        if ($withEscapes !== $withoutEscapes) {
+            throw new QueryGuardException(
+                'The query is quoted in a way that means different things under different MySQL '
+                .'sql_mode settings (a backslash before a quote), so it was refused rather than '
+                ."guessed at. Write a quote inside a literal as '' instead of \\'."
+            );
+        }
+
+        foreach ($withEscapes as [$offset, $length, $kind]) {
+            if ($kind !== self::IDENTIFIER) {
+                continue;
+            }
+
+            $name = substr($sql, $offset + 1, $length - 2);
+
+            if (preg_match(self::IDENTIFIER_BODY, $name) !== 1) {
+                throw new QueryGuardException(
+                    'A back-quoted identifier may only contain letters, digits, `_` and `$` — '
+                    ."[{$name}] does not, and its content would otherwise be read as SQL."
+                );
+            }
+        }
+
+        return $withEscapes;
+    }
+
+    /**
+     * One left-to-right pass over the statement. Returns null — "this does not parse" —
+     * when a quote or a block comment is left open at the end.
+     *
+     * A DOUBLE QUOTE outside a literal is REFUSED, because its meaning is mode-dependent in
+     * a way no single reading survives:
+     *   - with `ANSI_QUOTES` set, `"x"` is an IDENTIFIER;
+     *   - without it — the default, and what `pinSqlMode()` actively pins — `"x"` is a
+     *     STRING, and an apostrophe inside it is an ORDINARY BYTE.
+     * An earlier cut left these bytes unscanned, reasoning that reading the token as
+     * structure was the conservative choice. It is the opposite. On the mode the package
+     * pins for itself, `WHERE "a'" IS NOT NULL AND voucher_code LIKE 'ZQ%' AND "'b" …` has
+     * MySQL execute the predicate, while the scanner reads the two apostrophes as one
+     * literal and blanks everything between them — so `voucher_code` disappears from every
+     * scan, the shape guard is never consulted, and the same trick hides `UNION`, a
+     * subquery and a blocklisted table. Measured on 8.4.10: the statement runs and
+     * discriminates (1 row for a hit, 0 for a miss).
+     *
+     * Scanning it under both readings and comparing (the trick used for backslashes) would
+     * work, but refusing is better here: `"` has no role in a diagnostic SELECT that `'`
+     * (values) and back-ticks (identifiers) do not already fill, so the capability lost is
+     * negligible next to a delimiter whose meaning the server can flip. A double quote
+     * INSIDE a string literal is untouched, so JSON values (`'{"a":1}'`) are unaffected.
+     *
+     * @return list<array{int, int, string}>|null
+     *
+     * @throws QueryGuardException on a structural double quote
+     */
+    private static function scan(string $sql, bool $backslashEscapes): ?array
+    {
+        $spans = [];
+        $length = strlen($sql);
+        $i = 0;
+
+        while ($i < $length) {
+            $char = $sql[$i];
+            $next = $sql[$i + 1] ?? '';
+
+            if ($char === '#' || ($char === '-' && $next === '-' && self::endsDoubleDash($sql[$i + 2] ?? ''))) {
+                // Line comment. MySQL requires whitespace (or end of input) after `--`,
+                // which is why the third byte is inspected: `1--2` is arithmetic, and
+                // reading it as a comment would delete a column reference from the scan.
+                $end = strcspn($sql, "\n", $i) + $i;
+                $spans[] = [$i, $end - $i, self::COMMENT];
+                $i = $end;
+
+                continue;
+            }
+
+            if ($char === '/' && $next === '*') {
+                $end = strpos($sql, '*/', $i + 2);
+
+                if ($end === false) {
+                    return null;
+                }
+
+                $spans[] = [$i, $end + 2 - $i, self::COMMENT];
+                $i = $end + 2;
+
+                continue;
+            }
+
+            if ($char === '"') {
+                throw new QueryGuardException(
+                    'A double quote outside a string literal is not allowed — MySQL reads "x" as a '
+                    .'string or as an identifier depending on sql_mode, so it cannot be read one way '
+                    ."safely. Use ' for values and back-ticks for identifiers."
+                );
+            }
+
+            if ($char !== "'" && $char !== '`') {
+                $i++;
+
+                continue;
+            }
+
+            $start = $i;
+            $i++;
+
+            while (true) {
+                if ($i >= $length) {
+                    return null;
+                }
+
+                // A backslash escapes the next byte in a string literal — but ONLY while the
+                // server honours backslash escaping, which is the whole disagreement this
+                // scanner exists to detect. It never applies inside back-ticks.
+                if ($char === "'" && $backslashEscapes && $sql[$i] === '\\') {
+                    $i += 2;
+
+                    continue;
+                }
+
+                if ($sql[$i] === $char) {
+                    // A doubled delimiter escapes itself in BOTH modes (`''` in a literal,
+                    // ` `` ` in an identifier), so it never ends the span.
+                    if (($sql[$i + 1] ?? '') === $char) {
+                        $i += 2;
+
+                        continue;
+                    }
+
+                    $i++;
+
+                    break;
+                }
+
+                $i++;
+            }
+
+            $spans[] = [$start, $i - $start, $char === "'" ? self::LITERAL : self::IDENTIFIER];
+        }
+
+        return $spans;
+    }
+
+    /**
+     * True when the byte after `--` makes it a comment introducer rather than two minus
+     * signs. MySQL accepts whitespace or a control character there; end of input counts too,
+     * which is what the empty string means here.
+     *
+     * "Control character" is where this drifted from the server: MySQL also counts `0x7F`,
+     * which `< ' '` does not — and one byte of drift was a full bypass, because an
+     * apostrophe inside what MySQL treats as a comment opens a LITERAL here and blanks the
+     * real SQL after it. That is now closed upstream by REFUSED_BYTES rather than by
+     * widening this test: every control byte except tab/newline/CR is refused before the
+     * scan begins, so the only ones that can reach here are the three that are ordinary
+     * whitespace to both readers. Widening the test would have fixed the byte; refusing the
+     * class is what makes the next spelling impossible.
+     */
+    private static function endsDoubleDash(string $char): bool
+    {
+        return $char === '' || $char === ' ' || $char === "\t" || $char === "\n" || $char === "\r";
+    }
+}

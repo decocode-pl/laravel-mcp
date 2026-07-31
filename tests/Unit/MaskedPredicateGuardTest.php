@@ -517,10 +517,93 @@ it('refuses a forged placeholder at the redaction entry point too, not only via 
         ->toThrow(QueryGuardException::class, 'control character');
 });
 
-it('collapses single-quoted literals idempotently and leaves double-quoted text alone', function () {
-    // Double quotes stay: under ANSI_QUOTES MySQL reads them as an identifier, so
-    // collapsing them would let a column comparison pass as an equality.
+it('refuses a fragment whose literals depend on the sql_mode quoting rules', function () {
+    // The guard runs BEFORE QueryGuard::validate() sees the assembled statement, so it may
+    // not rely on that later pass: everything it does — collapsing, erasure, boolean
+    // context — is only meaningful once the fragment parses the same way here and on the
+    // server.
+    //
+    // Honest about what this covers: the refusal is DOUBLED inside assertPredicate — the
+    // explicit scanner call at the top, and assertNoSubquery(), which normalises through
+    // the same scanner. Mutating either one alone leaves this green, so it pins the
+    // BEHAVIOUR, not one line. The explicit call is kept anyway: it makes this method
+    // self-contained (read_query reuses it without inheriting a checklist) instead of
+    // resting on a sibling check happening to normalise first.
+    expect(fn () => predicateGuard()->assertPredicate(
+        "note = 'x\\' -- ' AND voucher_code = 'S'",
+        'gift_card_items'
+    ))->toThrow(QueryGuardException::class, 'different MySQL sql_mode');
+});
+
+it('refuses a back-quoted identifier that carries a predicate (shape-guard bypass)', function () {
+    // One identifier to MySQL; neutralising the back-ticks made this read as a vouched-for
+    // equality, leaving the SERVER's "unknown column" as the only thing refusing it.
+    expect(fn () => predicateGuard()->assertPredicate(
+        "`voucher_code = 'S'` IS NULL",
+        'gift_card_items'
+    ))->toThrow(QueryGuardException::class, 'back-quoted identifier');
+});
+
+it('redacts a repeated value however it is wrapped', function (string $fragment) {
+    // An exact-match repeat check was routed around by the most natural diagnostic spelling
+    // there is — "find it by code, or by a mention in the note" — and by a trailing space or
+    // different case, which MySQL's default collation matches anyway. The check compares the
+    // value INSIDE the quotes, case-insensitively, so a wrapper no longer smuggles it into
+    // the trail.
+    $guard = predicateGuard();
+    $columns = $guard->assertPredicate($fragment, 'gift_card_items');
+
+    expect($guard->redactMaskedLiterals($fragment, $columns))
+        ->not->toContain('ABCD1234EF');
+})->with([
+    'wrapped in wildcards' => ["voucher_code = 'ABCD1234EF' OR note LIKE '%ABCD1234EF%'"],
+    'prefix wildcard' => ["voucher_code = 'ABCD1234EF' OR note LIKE 'ABCD1234EF%'"],
+    'trailing space' => ["voucher_code = 'ABCD1234EF' OR note = 'ABCD1234EF '"],
+    'exact repeat' => ["voucher_code = 'ABCD1234EF' OR note = 'ABCD1234EF'"],
+]);
+
+it('redacts a repeated value spelled in a different case', function () {
+    $guard = predicateGuard();
+    $fragment = "voucher_code = 'ABCD1234EF' OR note = 'abcd1234ef'";
+    $columns = $guard->assertPredicate($fragment, 'gift_card_items');
+
+    expect($guard->redactMaskedLiterals($fragment, $columns))->not->toContain('abcd1234ef');
+});
+
+it('redacts a value containing a doubled quote (verifier/redactor drift)', function (string $fragment) {
+    // Third time this class appeared: verification and redaction disagreed about back-ticks,
+    // then about a missing separator, then about the DOUBLED QUOTE. `'a''b'` is ONE literal
+    // to MySQL and to the scanner, and was TWO to the regex redaction still used here — so a
+    // shape that verified could not be located to cut, and the value went to the audit log
+    // verbatim. Both readings now come from one scan, which is why there is no next spelling.
+    $guard = predicateGuard();
+    $columns = $guard->assertPredicate($fragment, 'gift_card_items');
+
+    expect($guard->redactMaskedLiterals($fragment, $columns))->not->toContain('REALSECRET9');
+})->with([
+    'equality' => ["voucher_code = 'X''REALSECRET9'"],
+    'in list' => ["voucher_code IN ('a''b','REALSECRET9')"],
+]);
+
+it('redaction re-establishes the quoting on its own input', function () {
+    // Public method, reachable with its own string: a fragment whose literals re-pair would
+    // have it cut the wrong spans and write back the very value it exists to remove.
+    expect(fn () => predicateGuard()->redactMaskedLiterals(
+        "note = 'x\\' -- ' AND voucher_code = 'S'",
+        ['voucher_code']
+    ))->toThrow(QueryGuardException::class);
+});
+
+it('collapses single-quoted literals idempotently, the scanner\'s way', function () {
     expect(MaskedPredicateGuard::collapseSingleQuotedLiterals("a = 'x'"))->toBe("a = ''");
     expect(MaskedPredicateGuard::collapseSingleQuotedLiterals("a = ''"))->toBe("a = ''");
-    expect(MaskedPredicateGuard::collapseSingleQuotedLiterals('a = "x"'))->toBe('a = "x"');
+
+    // The doubled quote is ONE literal — to MySQL, to SqlQuoteScanner and now here too.
+    // The old regex read it as two, and a docblock elsewhere asserted the two readings
+    // agreed; they agreed only by luck (the residue failed closed).
+    expect(MaskedPredicateGuard::collapseSingleQuotedLiterals("a = 'x''y'"))->toBe("a = ''");
+
+    // A double quote outside a literal is refused upstream, so it can never reach a shape.
+    expect(fn () => MaskedPredicateGuard::collapseSingleQuotedLiterals('a = "x"'))
+        ->toThrow(QueryGuardException::class);
 });

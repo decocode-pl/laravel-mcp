@@ -153,7 +153,10 @@ applies this Passport bootstrap automatically when channel B is on (opt out with
   financial/national ids *and* direct PII (e-mail, phone/mobile, person-name columns incl. no-underscore
   variants, street/address incl. `ip_address`, postal/zip code, date of birth, user-agent) — plus
   recursive scrubbing of PII nested in JSON / PHP-serialized columns (toggle `MCP_MASK_SCRUB_JSON`,
-  default on); whole tables hidden by a blocklist. Matching is best-effort by column name: broad
+  default on); whole tables hidden by a blocklist — with one documented gap: `SHOW TABLES` /
+  `SHOW TABLE STATUS` still reveal that a blocklisted table EXISTS and its metadata (row estimate,
+  size, update time), because the blocklist scans the statement for the table's NAME and `SHOW` does
+  not contain it. No row content is exposed. Matching is best-effort by column name: broad
   categories (`*address*`, `*ssn*`, `*zip*`, `*dob*`, `*birth*`) can't slip a variant, but person names can't go
   broad (a `*name*` would swallow entity names) — an unlabelled person column (`applicant`) or a bare
   `name`/`city` is NOT auto-masked, so review your schema and extend `masking.patterns`. Broad
@@ -172,7 +175,8 @@ applies this Passport bootstrap automatically when channel B is on (opt out with
   needs to *ask* about a value it already holds, without ever *seeing* it: a voucher code quoted in a
   customer's ticket, an order reference from an e-mail. **`masking.filterable`** (table-pattern =>
   column-patterns) marks a column that stays fully masked in output yet may be referenced in a
-  `count_rows` predicate — and only as `col = 'value'`, `col IN ('a','b')` or `col IS [NOT] NULL`, with
+  `count_rows` **or `read_query` `WHERE`** predicate — and only as `col = 'value'`, `col IN ('a','b')`
+  or `col IS [NOT] NULL`, with
   the value **quoted** (a bare number would compare numerically and match on a prefix). Ranges,
   `LIKE`/`REGEXP`, arithmetic and bitwise operators, casts, functions wrapping the column and comparisons
   to another column are refused: those make a masked value *searchable* instead of confirmable. The term
@@ -190,6 +194,14 @@ applies this Passport bootstrap automatically when channel B is on (opt out with
   recorded in the audit trail
   (`masked_predicate`), `schema_describe` reports a `filterable` flag per column, and
   `mcp:masking:audit` lists them for review.
+- **Filterability applies to `WHERE` only — never to `ORDER BY` / `GROUP BY` / `HAVING`.** Those keep the
+  blanket refusal: the argument for filtering is about *equality against a value you already hold*, while
+  sorting by a hidden value discloses its order across every row returned and grouping discloses its
+  cardinality — neither is something a per-column opt-in can make safe. `read_query` therefore splits its
+  tail in two and relaxes only the first half. Note what `read_query` adds over `count_rows` here: it
+  returns the ROW, so the caller learns the record a code belongs to, not just how many rows carry it.
+  That is usually the point (the order behind a voucher code from a customer's ticket) and it is also the
+  extra disclosure — weigh it when opting a column in.
 - **Proving a duplicate without revealing the value:** `masking.partial` accepts `fingerprint`, which
   emits a keyed HMAC of the value (`[fp:9a3c1f2b7d04]`) instead of the placeholder. Equal values read as
   equal fingerprints, so "did this card issue the same code twice" is answerable from ordinary masked
@@ -208,9 +220,9 @@ trail (if the call cannot be logged, no data is returned).
 
 | Tool | Capability | What it does |
 |---|---|---|
-| `read_query` | `read` | Ad-hoc `SELECT` against `mcp_ro`. SELECT-only, single statement, forced LIMIT, blocked tables refused, sensitive columns + nested JSON masked. To keep masking from being evaded, the projection allows only `*` / `t.*` / bare columns / numeric literals — **function calls, expressions, aliasing, `UNION`/`INTERSECT`/`EXCEPT`, CTEs, `FROM`-subqueries, JOINs/comma-joins and JSON extraction are rejected** (each can surface a column past name-based or table-qualified masking). Single-table only — aggregates live in `count_rows`. |
+| `read_query` | `read` | Ad-hoc `SELECT` against `mcp_ro`. SELECT-only, single statement, forced LIMIT, blocked tables refused, sensitive columns + nested JSON masked. To keep masking from being evaded, the projection allows only `*` / `t.*` / bare columns / numeric literals — **function calls, expressions, aliasing, `UNION`/`INTERSECT`/`EXCEPT`, CTEs, `FROM`-subqueries, JOINs/comma-joins and JSON extraction are rejected** (each can surface a column past name-based or table-qualified masking). A masked column may appear in `WHERE` only if the project marks it `masking.filterable`, and never in `ORDER BY` / `GROUP BY` / `HAVING`. `EXPLAIN <SELECT>` is held to the same rules as the SELECT it wraps; after an `EXPLAIN`/`DESCRIBE` only a `SELECT` or a plain `DESCRIBE <table>` is accepted (`ANALYZE`, `FORMAT=JSON`/`TREE`, `TABLE …` and `FOR CONNECTION` are refused). A double quote outside a string literal is refused too — its meaning depends on `sql_mode`, so use `'` for values and back-ticks for identifiers — as are control bytes (C0 except tab/newline/CR, plus DEL), which can steer how MySQL parses a comment, a backslash before a quote inside a literal (write `''` instead of `\'`), and a back-quoted identifier containing anything outside `[A-Za-z0-9_$]`. Single-table only — aggregates live in `count_rows`. |
 | `count_rows` | `read` | Row count for a table, optional `WHERE`. The projection is fixed to `COUNT(*)` (never a column value), the table must be a plain non-blocked identifier, and the assembled query is guarded. Masked columns may not be referenced — **except** those the project marks `masking.filterable`, which accept an equality test against a value the caller already holds (never a range, `LIKE` or function). Fills the aggregation gap `read_query` leaves. |
-| `schema_describe` | `read` | Lists readable tables, or a table's columns. Blocked tables are hidden; each column notes whether its values are `masked` and whether it is `filterable` — freely for an un-masked column, **equality-only in `count_rows`** for a masked one. Returns **no row data**. |
+| `schema_describe` | `read` | Lists readable tables, or a table's columns. Blocked tables are hidden; each column notes whether its values are `masked` and whether it is `filterable` — freely for an un-masked column, **equality-only, and only in a `WHERE`,** for a masked one. Returns **no row data**. |
 | `order_inspect` | `read` | Example domain tool — fetches one record + related rows by id. **Config-driven**; only registers once `mcp.tools.order_inspect` is set, so the package ships no project-specific schema. |
 
 The server exposing these tools is registered in the app (not auto-edited by `mcp:install`).

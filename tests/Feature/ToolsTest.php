@@ -668,20 +668,330 @@ it('count_rows keeps refusing masked predicates when nothing is marked filterabl
     expect($response->isError())->toBeTrue();
 });
 
-it('read_query is untouched by filterability — its oracle guard still refuses the column', function () {
+it('read_query finds the rows carrying a filterable masked code, still masking it', function () {
     test()->actingAs(readAccount(), 'mcp');
     voucherTable();
 
-    // Deliberate scope line for 0.3.4: only count_rows (whose predicate is a pure
-    // boolean WHERE) takes the relaxation. read_query's tail mixes WHERE with
-    // ORDER BY / GROUP BY in one scan, so relaxing it needs the tail split apart first
-    // — a separate change with its own adversarial re-audit.
+    // 0.3.5: the operator holds the code from the customer's ticket and needs the ORDER
+    // it belongs to — which count_rows, returning only an integer, cannot give. The value
+    // stays masked in the projection, so the answer adds the row's context and nothing else.
     $response = callTool(app(ReadQueryTool::class), [
-        'sql' => "SELECT id, order_id FROM gift_card_items WHERE voucher_code = 'a1b2c3d4e5'",
+        'sql' => "SELECT id, order_id, voucher_code FROM gift_card_items WHERE voucher_code = 'a1b2c3d4e5'",
+    ]);
+    $payload = json_decode((string) $response->content(), true);
+
+    expect($response->isError())->toBeFalse();
+    expect($payload['row_count'])->toBe(2);
+    expect(array_column($payload['rows'], 'order_id'))->toBe([10, 10]);
+    expect($payload['rows'][0]['voucher_code'])->toBe('[masked]');
+});
+
+it('read_query still refuses ORDER BY on a filterable masked column', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // The reason the tail had to be SPLIT rather than relaxed: filterability is an
+    // argument about equality on a high-entropy value, and says nothing about disclosing
+    // the ordering of a whole result set. This must stay refused for a filterable column.
+    $response = callTool(app(ReadQueryTool::class), [
+        'sql' => 'SELECT id FROM gift_card_items ORDER BY voucher_code',
+    ]);
+
+    expect($response->isError())->toBeTrue();
+    expect((string) $response->content())->toContain('ORDER BY');
+});
+
+it('read_query still refuses GROUP BY on a filterable masked column', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    $response = callTool(app(ReadQueryTool::class), [
+        'sql' => 'SELECT id FROM gift_card_items GROUP BY voucher_code',
+    ]);
+
+    expect($response->isError())->toBeTrue();
+});
+
+it('read_query refuses a filterable column in WHERE and ORDER BY at once', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // A vetted equality in the WHERE half must not buy the ORDER BY half: each region is
+    // judged on its own, and the sort region takes no exemption at all.
+    $response = callTool(app(ReadQueryTool::class), [
+        'sql' => "SELECT id FROM gift_card_items WHERE voucher_code = 'a1b2c3d4e5' ORDER BY voucher_code",
+    ]);
+
+    expect($response->isError())->toBeTrue();
+    expect((string) $response->content())->toContain('ORDER BY');
+});
+
+it('read_query refuses searching a filterable masked column', function (string $where) {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // Same policy object as count_rows, so the same shapes are refused: filterability
+    // grants EQUALITY, never search.
+    $response = callTool(app(ReadQueryTool::class), [
+        'sql' => "SELECT id FROM gift_card_items WHERE {$where}",
+    ]);
+
+    expect($response->isError())->toBeTrue();
+})->with([
+    'like prefix' => ["voucher_code LIKE 'a1%'"],
+    'range' => ["voucher_code > 'a'"],
+    'function wrapper' => ['LENGTH(voucher_code) = 10'],
+    'column comparison' => ['voucher_code = order_id'],
+    'bare number (numeric coercion)' => ['voucher_code = 6069'],
+    'operator binding to the equality' => ["'379' = voucher_code >> 4"],
+]);
+
+it('read_query refuses a masked column the project did not mark filterable', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    $response = callTool(app(ReadQueryTool::class), [
+        'sql' => "SELECT id FROM customers WHERE email = 'jan@decocode.pl'",
+    ]);
+
+    expect($response->isError())->toBeTrue();
+    expect((string) $response->content())->toContain('email');
+});
+
+it('read_query keeps refusing masked predicates when nothing is marked filterable', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+    // The shipped default: `filterable` empty → the blanket 0.3.3 refusal, unchanged.
+    config()->set('mcp.masking.filterable', []);
+
+    $response = callTool(app(ReadQueryTool::class), [
+        'sql' => "SELECT id FROM gift_card_items WHERE voucher_code = 'a1b2c3d4e5'",
     ]);
 
     expect($response->isError())->toBeTrue();
     expect((string) $response->content())->toContain('voucher_code');
+});
+
+it('refuses a predicate whose literals re-pair under NO_BACKSLASH_ESCAPES', function (string $tool) {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // The parser-side residuum that survived 0.3.4. Under the default sql_mode the
+    // backslash escapes the quote, so `-- '` is literal text and `voucher_code` is a
+    // scannable reference; under NO_BACKSLASH_ESCAPES the literal ends early and the rest
+    // becomes a COMMENT, hiding the masked column from every scan while the server still
+    // executes one of the two readings. Neither tool may guess which.
+    $where = "note = 'x\\' -- ' AND voucher_code = 'a1b2c3d4e5'";
+
+    $response = $tool === 'read_query'
+        ? callTool(app(ReadQueryTool::class), ['sql' => "SELECT id FROM gift_card_items WHERE {$where}"])
+        : callTool(app(CountRowsTool::class), ['table' => 'gift_card_items', 'where' => $where]);
+
+    expect($response->isError())->toBeTrue();
+})->with(['read_query', 'count_rows']);
+
+it('refuses a back-quoted identifier carrying a predicate past the shape guard', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // `` `voucher_code = 'a1b2c3d4e5'` `` is ONE identifier to MySQL. Neutralising the
+    // back-ticks made the guard read a vouched-for equality, so the only thing refusing
+    // this was the SERVER's "unknown column" — not the guard.
+    $response = callTool(app(ReadQueryTool::class), [
+        'sql' => "SELECT id FROM gift_card_items WHERE `voucher_code = 'a1b2c3d4e5'` IS NULL",
+    ]);
+
+    expect($response->isError())->toBeTrue();
+    expect((string) $response->content())->toContain('back-quoted identifier');
+});
+
+it('refuses a double-quoted token smuggling a predicate past the scanners', function (string $tool) {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+    config()->set('mcp.masking.filterable', []);
+
+    // Found by an adversarial audit of 0.3.5 and reproduced on MySQL 8.4.10. Without
+    // ANSI_QUOTES — the default, and the mode pinSqlMode() pins — `"a'"` is a STRING, so
+    // its apostrophe is an ordinary byte to MySQL but opened a literal for the scanner.
+    // The two apostrophes then paired across the predicate and blanked `voucher_code` out
+    // of every scan: the shape guard was never consulted, and the same trick hid UNION, a
+    // subquery and a blocklisted table. Measured: the statement ran and discriminated
+    // (1 row for a hit, 0 for a miss) — a full prefix oracle.
+    $where = "\"a'\" IS NOT NULL AND voucher_code LIKE 'a1%' AND \"'b\" IS NOT NULL";
+
+    $response = $tool === 'read_query'
+        ? callTool(app(ReadQueryTool::class), ['sql' => "SELECT id FROM gift_card_items WHERE {$where}"])
+        : callTool(app(CountRowsTool::class), ['table' => 'gift_card_items', 'where' => $where]);
+
+    expect($response->isError())->toBeTrue();
+    expect((string) $response->content())->toContain('double quote');
+})->with(['read_query', 'count_rows']);
+
+it('read_query refuses an explainable statement that carries no SELECT', function (string $sql) {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+    config()->set('mcp.masking.filterable', []);
+
+    // `TABLE t ORDER BY c` (MySQL 8.0.19+) is explainable and contains no `select`, so a
+    // refusal keyed on that word missed it entirely — skipping the projection guard, the
+    // single-table check, the table resolution masking needs, the blanket refusal on
+    // `ORDER BY <masked>` and the forced LIMIT, for a statement ANALYZE actually EXECUTES.
+    $response = callTool(app(ReadQueryTool::class), ['sql' => $sql]);
+
+    expect($response->isError())->toBeTrue();
+})->with([
+    'table' => ['EXPLAIN TABLE gift_card_items ORDER BY voucher_code'],
+    'analyze table' => ['EXPLAIN ANALYZE TABLE gift_card_items ORDER BY voucher_code'],
+    'format json table' => ['EXPLAIN FORMAT=JSON TABLE gift_card_items ORDER BY voucher_code'],
+]);
+
+it('read_query redacts a repeated value everywhere in the trail, not just in WHERE', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // 0.3.4 closed `code = 'S' AND note = 'S'` — a value repeated on an ORDINARY column
+    // still reached the audit table. 0.3.5 reopened it OUTSIDE the WHERE clause, because
+    // only that clause was handed to the redactor, and the sort region is outside it by
+    // construction. The redactor's repeat-check can only see the text it is given.
+    callTool(app(ReadQueryTool::class), [
+        'sql' => "SELECT id, order_id FROM gift_card_items WHERE voucher_code = 'a1b2c3d4e5' "
+            ."ORDER BY order_id = 'a1b2c3d4e5'",
+    ]);
+
+    $params = json_decode(
+        (string) DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first()->parameters,
+        true
+    );
+
+    expect($params['sql'])->not->toContain('a1b2c3d4e5');
+    expect($params['masked_predicate'])->toBe(['voucher_code']);
+});
+
+it('leaves an audit trail when the statement reaches the database and fails', function (string $tool) {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // The trail is the compensating control for the whole `filterable` relaxation, so
+    // "execute with no trace" is the one primitive it must not offer. A predicate can be
+    // made to fail exactly when it MATCHES — on MySQL 8.4.10 `AND EXP(id*1000) > 0`
+    // overflows only if a row comes back, so a hit errors and a miss returns zero rows —
+    // and the trail then recorded nothing but the misses, inverting what it is for.
+    //
+    // The previous version of this test asserted `isError() || $entry !== null`, which is
+    // satisfied by the error ALONE: it permitted the very state it was meant to forbid, and
+    // stayed green with the whole fix reverted. It now asserts the trail directly, and the
+    // failure is forced with a statement the database refuses (an unknown column) rather
+    // than one that depends on MySQL-only arithmetic, so it holds on sqlite too.
+    $before = DB::connection('mcp_ctl')->table('mcp_audit_log')->count();
+
+    $response = $tool === 'read_query'
+        ? callTool(app(ReadQueryTool::class), [
+            'sql' => "SELECT no_such_column FROM gift_card_items WHERE voucher_code = 'a1b2c3d4e5'",
+        ])
+        : callTool(app(CountRowsTool::class), [
+            'table' => 'gift_card_items',
+            'where' => "voucher_code = 'a1b2c3d4e5' AND no_such_column = 1",
+        ]);
+
+    $entry = DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first();
+
+    expect($response->isError())->toBeTrue();
+    expect(DB::connection('mcp_ctl')->table('mcp_audit_log')->count())->toBe($before + 1);
+
+    $params = json_decode((string) $entry->parameters, true);
+    expect($params['outcome'])->toBe('failed');
+    expect($params['masked_predicate'])->toBe(['voucher_code']);
+
+    // …and the value is still redacted on the failure path.
+    expect((string) $entry->parameters)->not->toContain('a1b2c3d4e5');
+})->with(['read_query', 'count_rows']);
+
+it('read_query caps the statement, because a comment now costs its full length', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // Comments are blanked to spaces rather than removed (the mask must stay byte-aligned with
+    // the statement), so from 0.3.5 a megabyte of comment is a megabyte of EXECUTED SQL and a
+    // megabyte of `mcp_audit_log`. Measured before the cap: 4 MB of comment took the guard chain
+    // 4.3 s. The earlier "no length cap" decision predates that change.
+    $response = callTool(app(ReadQueryTool::class), [
+        'sql' => 'SELECT id FROM gift_card_items /* '.str_repeat('x', 70000).' */',
+    ]);
+
+    expect($response->isError())->toBeTrue();
+});
+
+it('read_query refuses an EXPLAIN that probes a masked column (plan oracle)', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+    // Not filterable — the blanket refusal is what must reach the plan path too.
+    config()->set('mcp.masking.filterable', []);
+
+    // Present since 0.3.0 and reachable on every deployment that masks per-table: the
+    // SELECT was refused while the SAME statement under EXPLAIN was not, because resolving
+    // the table returned null for the whole EXPLAIN family and per-table masking never
+    // fired. Measured on MySQL 8.4.10: a miss plans as `no matching row in const table`,
+    // a hit as `type=const rows=1`, and `LIKE 'aa%'` vs `'qq%'` estimate 100 rows vs 1 —
+    // a boolean oracle and a prefix oracle.
+    $select = callTool(app(ReadQueryTool::class), [
+        'sql' => "SELECT id FROM gift_card_items WHERE voucher_code LIKE 'a1%'",
+    ]);
+    $explain = callTool(app(ReadQueryTool::class), [
+        'sql' => "EXPLAIN SELECT id FROM gift_card_items WHERE voucher_code LIKE 'a1%'",
+    ]);
+
+    expect($select->isError())->toBeTrue();
+    expect($explain->isError())->toBeTrue();
+    expect((string) $explain->content())->toContain('voucher_code');
+});
+
+it('read_query applies the projection guard to an EXPLAINed SELECT', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // The early return also skipped aliasing and the single-table requirement for plans.
+    $aliased = callTool(app(ReadQueryTool::class), [
+        'sql' => 'EXPLAIN SELECT voucher_code AS x FROM gift_card_items',
+    ]);
+
+    expect($aliased->isError())->toBeTrue();
+});
+
+it('read_query still explains an ordinary filtered query', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    // The fix must not cost the legitimate case it exists around: a plan for a query
+    // filtered on a NON-masked column stays available.
+    $response = callTool(app(ReadQueryTool::class), [
+        'sql' => 'EXPLAIN SELECT id FROM gift_card_items WHERE order_id = 10',
+    ]);
+
+    expect($response->isError())->toBeFalse();
+});
+
+it('read_query redacts the tested value from the audit trail', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    voucherTable();
+
+    callTool(app(ReadQueryTool::class), [
+        'sql' => "SELECT id FROM gift_card_items WHERE voucher_code = 'a1b2c3d4e5' AND order_id = 10",
+    ]);
+
+    $audit = DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first();
+    $params = json_decode((string) $audit->parameters, true);
+
+    // The column and the kind of test survive (that is what the trail is for); the
+    // credential-shaped value does not, or the log becomes another place it lives.
+    expect($params['sql'])->not->toContain('a1b2c3d4e5');
+    expect($params['sql'])->toContain('order_id = 10');
+    expect($params['masked_predicate'])->toBe(['voucher_code']);
+
+    // The trail has to survive as SQL: the redacted clause is spliced back BETWEEN
+    // keywords, so losing the whitespace around it fuses `WHERE` onto the column and
+    // `10` onto `LIMIT`, and what the trail exists for — being re-read — is gone.
+    expect($params['sql'])->toContain('WHERE voucher_code = [redacted]');
+    expect($params['sql'])->toContain('10 LIMIT');
 });
 
 it('read_query fingerprints a masked code so duplicates are visible without the value', function () {

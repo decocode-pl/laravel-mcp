@@ -103,9 +103,17 @@ abstract class AbstractDiagnosticTool extends Tool
             return Response::error('This MCP identity is not permitted to use this tool.');
         }
 
+        // The attempt belongs to THIS call. Tools are resolved per `tools/call` today, but
+        // `Mcp::local` keeps its context for a whole session and a registered instance would
+        // be reused — a later call refused by a guard would then be logged carrying the
+        // PREVIOUS call's SQL, possibly under a different account.
+        $this->attempt = null;
+
         try {
             $outcome = $this->run($request);
         } catch (QueryGuardException $e) {
+            $this->logAttempt($audit, $account, 'rejected');
+
             return Response::error('Query rejected: '.$e->getMessage());
         } catch (ValidationException $e) {
             // A missing or ill-typed argument (e.g. calling read_query without
@@ -113,6 +121,19 @@ abstract class AbstractDiagnosticTool extends Tool
             // fixes the call, instead of the generic "failed to run".
             return Response::error(ValidationMessages::from($e));
         } catch (QueryException $e) {
+            // The statement REACHED the database. Whether it then succeeded or was
+            // rejected is not the audit's business — see logAttempt().
+            //
+            // If the trail could NOT be written, this path must answer exactly what the
+            // success path answers when the trail cannot be written — otherwise a caller
+            // with a broken audit table still reads one bit per call: a predicate can be
+            // made to fail precisely when it MATCHES, so "database error" would mean HIT
+            // and "audit refused" would mean MISS. Same sentence for both makes the two
+            // indistinguishable, which is the only answer that discloses nothing.
+            if (! $this->logAttempt($audit, $account, 'failed')) {
+                return Response::error('Audit logging failed; refusing to return data (fail-closed).');
+            }
+
             // SQL that parsed but the database rejected (unknown column, syntax
             // error). This is a *diagnostic* tool: the operator who wrote the
             // statement should see the real reason to correct it. DatabaseErrorReason
@@ -122,6 +143,7 @@ abstract class AbstractDiagnosticTool extends Tool
             return Response::error('Query failed: '.DatabaseErrorReason::from($e));
         } catch (Throwable $e) {
             report($e);
+            $this->logAttempt($audit, $account, 'failed');
 
             return Response::error('The diagnostic tool failed to run.');
         }
@@ -143,6 +165,75 @@ abstract class AbstractDiagnosticTool extends Tool
         }
 
         return $this->json((array) ($outcome['payload'] ?? []));
+    }
+
+    /**
+     * What the audit trail should record if this call dies before returning.
+     *
+     * Set by a tool immediately BEFORE it hands a statement to the database, and read on
+     * every failure path. Null means nothing reached the database, so there is nothing to
+     * record.
+     *
+     * @var array<string, mixed>|null
+     */
+    private ?array $attempt = null;
+
+    /**
+     * Declare that a statement is about to be executed, and what the trail should say about
+     * it. Call this immediately before the query — never after.
+     *
+     * Without it the trail recorded only the calls that SUCCEEDED, which inverts what it is
+     * for. A predicate on a filterable column can be made to fail exactly when it MATCHES —
+     * `WHERE code = '<guess>' AND EXP(id*1000) > 0` overflows only if a row comes back
+     * (measured on 8.4.10: a hit raises SQLSTATE 22003, a miss returns zero rows) — so a
+     * caller sweeping candidates got one bit per call while `mcp_audit_log` filled up with
+     * nothing but the misses. The trail is the compensating control for the whole
+     * `filterable` relaxation, so "execute without a trace" is the one primitive it must not
+     * offer, and an earlier fix only moved one of the three ways to reach it.
+     *
+     * @param  array<string, mixed>  $parameters
+     */
+    protected function recordAttempt(array $parameters): void
+    {
+        $this->attempt = $parameters;
+    }
+
+    /**
+     * Write the trail for a call that did not return normally. Returns whether it was written.
+     *
+     * Two callers, two different meanings for `false`, and they are NOT interchangeable:
+     *  - `QueryException` — the statement reached the database, so an unwritten trail must produce
+     *    the SAME sentence the success path produces when it cannot write one. Otherwise the reply
+     *    itself is the oracle: "database error" would mean HIT and "audit refused" would mean MISS.
+     *  - `QueryGuardException` / `Throwable` — nothing reached the database (or nothing is known to
+     *    have), so best effort is right: turning a logging failure into a second error would tell
+     *    the caller less, not more.
+     * The success path stays fail-CLOSED: there, data is about to be returned, so an unrecordable
+     * disclosure is refused outright.
+     *
+     * @param  Authenticatable|null  $account
+     */
+    private function logAttempt(AuditLogger $audit, $account, string $outcome): bool
+    {
+        if ($this->attempt === null) {
+            return true;
+        }
+
+        try {
+            $audit->log(
+                channel: $this->channel(),
+                name: $this->name(),
+                parameters: $this->attempt + ['outcome' => $outcome],
+                accountId: $account instanceof Model ? (int) $account->getKey() : null,
+                rowCount: null,
+                resultSummary: null,
+            );
+            return true;
+        } catch (Throwable $e) {
+            report($e);
+
+            return false;
+        }
     }
 
     /**
@@ -181,22 +272,21 @@ abstract class AbstractDiagnosticTool extends Tool
     /**
      * Remove `NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES` from the read session's sql_mode.
      *
-     * Every SQL guard in this package reads quotes and identifiers the standard way:
-     * literal stripping assumes backslash escaping, and a double-quoted token is
-     * treated as a STRING (never an identifier). Those two flags invert both
-     * assumptions, and under them a crafted literal can re-pair the quotes a scanner
-     * sees — hiding a masked column from the oracle guard entirely, so no shape check
-     * runs at all. That is an environmental premise the package should not merely hope
-     * for, so it pins it on its own session rather than trusting the server default.
+     * These two flags change how SQL is PARSED: they re-pair quotes and re-read a
+     * double-quoted token as an identifier. The package no longer DEPENDS on their absence
+     * — SqlQuoteScanner (0.3.5) refuses any statement whose literals would be paired
+     * differently under them, so a scanner can no longer be shown a different statement
+     * than the server executes. This narrows the blast radius instead: with the flags off,
+     * the readings the guards accept and the reading MySQL performs are the same one, so a
+     * legitimate query is not refused for an ambiguity the session need not have.
      *
      * Surgical on purpose: the current mode is read and only those two flags removed, so
      * the STRICT modes, ONLY_FULL_GROUP_BY and anything else the deployment relies on stay.
      * Tokens are re-filtered to `[A-Z0-9_]` before being interpolated, so the value —
      * which comes from the server, not the caller — cannot carry anything else.
      *
-     * The quote-agnostic stripper that fixes the parsing side at the source is a
-     * separate change; this closes the environmental half now. MySQL-only path, so it
-     * is not exercised by the sqlite test suite (same limitation as `SHOW GRANTS`).
+     * MySQL-only path, so it is not exercised by the sqlite test suite (same limitation as
+     * `SHOW GRANTS`).
      */
     private function pinSqlMode(string $connection): void
     {

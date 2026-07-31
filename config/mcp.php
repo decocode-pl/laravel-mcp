@@ -111,7 +111,7 @@ return [
         ],
         // Un-masked even though they match a pattern: verification timestamps
         // carry no PII (just "when verified") but match `*email*` / `*phone*` /
-        // `*mobile*`. Also keeps them filterable in `count_rows`.
+        // `*mobile*`. Also keeps them freely filterable (an un-masked column is).
         'allowlist' => ['email_verified_at', 'phone_verified_at', 'mobile_verified_at'],
         // Keyed by EXACT column name (NOT a pattern): `'email' => 'email'` softens
         // only a column literally named `email`; `customer_email` still matches
@@ -160,8 +160,14 @@ return [
             // 'orders' => ['address_id'],
         ],
 
-        // filterable (0.3.4) — columns that stay FULLY MASKED in output but may be
-        // referenced in a `count_rows` predicate. Masking hides a value; this decides
+        // filterable (0.3.4; extended to read_query in 0.3.5) — columns that stay FULLY
+        // MASKED in output but may be referenced in a `count_rows` predicate OR in a
+        // `read_query` WHERE clause. Read the difference before opting a column in:
+        // count_rows answers with an INTEGER, read_query returns the matching ROW — so a
+        // caller holding the value learns the record it belongs to, not just how many rows
+        // carry it. That is usually the point (the order behind a voucher code from a
+        // customer's ticket) and it is also the extra disclosure. ORDER BY / GROUP BY /
+        // HAVING never accept a masked column, filterable or not. Masking hides a value; this decides
         // whether the caller may ASK about a value it already has from elsewhere (a
         // voucher code quoted in a customer ticket, an order reference from an e-mail).
         // Without it the only way to make a column filterable is to un-mask it, i.e. to
