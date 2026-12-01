@@ -8,6 +8,7 @@ use Decocode\LaravelMcp\Capabilities\Capability;
 use Decocode\LaravelMcp\Security\MaskedPredicateGuard;
 use Decocode\LaravelMcp\Security\QueryGuard;
 use Decocode\LaravelMcp\Security\QueryGuardException;
+use Decocode\LaravelMcp\Security\SqlQuoteScanner;
 use Decocode\LaravelMcp\Security\TableBlocklist;
 use Decocode\LaravelMcp\Security\TrailRedactor;
 use Illuminate\Contracts\JsonSchema\JsonSchema;
@@ -164,6 +165,11 @@ class CountRowsTool extends AbstractDiagnosticTool
         // Validate the assembled query (SELECT-only, single statement, no exfiltration).
         $this->guard->validate($sql);
 
+        // What the blocklist reads and what runs must be one string: comments blanked, as
+        // read_query does. TableBlocklist keeps its own literal regex, and an apostrophe in a
+        // comment would otherwise hide a table name from it while the server ignores it.
+        $sql = SqlQuoteScanner::stripComments($sql);
+
         if (($blocked = $this->blocklist->firstBlockedReference($sql)) !== null) {
             // Same treatment as the blocklist check above and as read_query's: the trail gets
             // the PATTERN, never the token. This is the second of the two blocklist sites in
@@ -219,6 +225,9 @@ class CountRowsTool extends AbstractDiagnosticTool
         // committed, or the pair drifts exactly where the last three defects came from.
         $this->recordAttempt($audit);
 
+        // Executes the comment-blanked statement from above: the guards read the comment-free
+        // form, so a comment the server interprets (MariaDB's `/*M!…*/`, or any future
+        // marker) never reaches it carrying SQL nobody inspected.
         $count = (int) (DB::connection($connection)->selectOne($sql)->aggregate ?? 0);
 
         return [

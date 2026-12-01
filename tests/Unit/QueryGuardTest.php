@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Decocode\LaravelMcp\Security\QueryGuard;
 use Decocode\LaravelMcp\Security\QueryGuardException;
+use Decocode\LaravelMcp\Security\SqlQuoteScanner;
 
 beforeEach(function () {
     $this->guard = new QueryGuard;
@@ -414,3 +415,214 @@ it('captures a clause with no space around the keyword (oracle bypass regression
     'force index then order' => ['SELECT * FROM users FORCE INDEX(idx)ORDER BY email', 'order by email'],
     'partition then where'  => ["SELECT * FROM users PARTITION(p0)WHERE pesel = '1'", 'pesel ='],
 ]);
+
+// ---- query expressions that do not start with SELECT (0.3.7) ------------------------
+
+/**
+ * A subquery is `( <query expression> )`, and in MySQL 8.0.19+ a query expression starts
+ * with SELECT, TABLE, VALUES or WITH — not only SELECT. `(TABLE t …)` returns every column
+ * of `t` without naming one, so compared as a ROW against literals it is an order oracle
+ * over columns no scanner can see: `(1,'a',…) < (TABLE histories ORDER BY id DESC LIMIT 1)`
+ * bisects the full value of a masked column. Until 0.3.7 the guard only knew `(select`.
+ */
+dataset('non-select subqueries', [
+    'table in where'            => ["SELECT id FROM customers WHERE (1,'a','b','c','d') < (TABLE customers ORDER BY id DESC LIMIT 1)"],
+    'table with space'          => ["SELECT id FROM customers WHERE (1,'a') < ( TABLE customers LIMIT 1)"],
+    'table after comment'       => ["SELECT id FROM customers WHERE (1,'a') < (/**/TABLE customers LIMIT 1)"],
+    'table after newline'       => ["SELECT id FROM customers WHERE (1,'a') < (\nTABLE customers LIMIT 1)"],
+    'table after tab and crlf'  => ["SELECT id FROM customers WHERE (1,'a') < (\t\r\nTABLE customers LIMIT 1)"],
+    'table after line comment'  => ["SELECT id FROM customers WHERE (1,'a') < (-- x\nTABLE customers LIMIT 1)"],
+    'table after hash comment'  => ["SELECT id FROM customers WHERE (1,'a') < (# x\nTABLE customers LIMIT 1)"],
+    'table mixed case'          => ["SELECT id FROM customers WHERE (1,'a') < (TaBlE customers LIMIT 1)"],
+    'table back-quoted name'    => ["SELECT id FROM customers WHERE (1,'a') < (TABLE `customers` LIMIT 1)"],
+    'table nested parens'       => ["SELECT id FROM customers WHERE (1,'a') < ((TABLE customers LIMIT 1))"],
+    'table in IN'               => ['SELECT id FROM customers WHERE (id, name) IN (TABLE customers)'],
+    'table in EXISTS'           => ['SELECT id FROM customers WHERE EXISTS (TABLE customers)'],
+    'table in EXISTS no space'  => ['SELECT id FROM customers WHERE EXISTS(TABLE customers)'],
+    'table in ANY'              => ['SELECT id FROM customers WHERE id = ANY (TABLE orders)'],
+    'table in projection'       => ['SELECT id, (TABLE orders LIMIT 1) FROM customers'],
+    'table in order by'         => ['SELECT id FROM customers ORDER BY (TABLE orders LIMIT 1)'],
+    'table in group by'         => ['SELECT id FROM customers GROUP BY (TABLE orders LIMIT 1)'],
+    'table in having'           => ['SELECT id FROM customers HAVING (1) < (TABLE orders LIMIT 1)'],
+    'table as derived table'    => ['SELECT * FROM (TABLE customers) t'],
+    'values row'                => ['SELECT id FROM customers WHERE id IN (VALUES ROW(1), ROW(2))'],
+    'values row mixed case'     => ['SELECT id FROM customers WHERE id IN ( vAlUeS ROW(1))'],
+    'values mariadb tvc'        => ['SELECT id FROM customers WHERE id IN (VALUES (1), (2))'],
+    'with in a subquery'        => ['SELECT id FROM customers WHERE id IN (WITH a AS (TABLE orders) TABLE a)'],
+    'explain prefix'            => ["EXPLAIN SELECT id FROM customers WHERE (1,'a') < (TABLE customers LIMIT 1)"],
+    'show where'                => ["SHOW TABLES WHERE (1,'a') < (TABLE customers LIMIT 1)"],
+]);
+
+it('assertNoSubquery rejects a query expression that does not start with SELECT', function (string $sql) {
+    expect(fn () => $this->guard->assertNoSubquery($sql))
+        ->toThrow(QueryGuardException::class, 'Subqueries are not allowed');
+})->with('non-select subqueries');
+
+it('guardProjection rejects a query expression that does not start with SELECT', function (string $sql) {
+    expect(fn () => $this->guard->guardProjection($sql))->toThrow(QueryGuardException::class);
+})->with('non-select subqueries');
+
+it('does not mistake a literal or an identifier for a query expression', function (string $sql) {
+    // A literal is located by SqlQuoteScanner and blanked before the scan, so a value that
+    // spells a subquery is a value. A column whose name merely STARTS with a query keyword
+    // is a different word to `\b`.
+    $this->guard->validate($sql);
+    $this->guard->guardProjection($sql);
+    $this->guard->assertNoSubquery($sql);
+
+    expect(true)->toBeTrue();
+})->with([
+    'literal (table'        => ["SELECT id FROM customers WHERE note = '(table customers)'"],
+    'literal ( values'      => ["SELECT id FROM customers WHERE note = '( values row(1))'"],
+    'literal (with'         => ["SELECT id FROM customers WHERE note = '(with x)'"],
+    'literal procedure'     => ["SELECT id FROM customers WHERE note = 'procedure analyse()'"],
+    'literal into'          => ["SELECT id FROM customers WHERE note = 'into @x'"],
+    'doubled quote'         => ["SELECT id FROM customers WHERE note = 'it''s (table x)'"],
+    'column table_id'       => ['SELECT id FROM customers WHERE (table_id = 1)'],
+    'column values_count'   => ['SELECT id FROM customers WHERE (values_count > 1)'],
+    'column with_vat'       => ['SELECT id FROM customers WHERE (with_vat = 1)'],
+    'column tables'         => ['SELECT id FROM customers WHERE (tables = 1)'],
+    'column procedure_code' => ['SELECT id FROM customers WHERE procedure_code = 1'],
+    'column into_date'      => ['SELECT id FROM customers WHERE into_date IS NULL'],
+    'comment (table'        => ['SELECT id /* (table x) */ FROM customers'],
+]);
+
+it('rejects PROCEDURE and INTO outside literals', function (string $sql) {
+    // PROCEDURE ANALYSE (MariaDB, MySQL < 8.0) answers with each column's real min/max
+    // under result columns named `Min_value` / `Max_value`, which no masking rule keys on.
+    // INTO stores a row in a user variable instead of returning it — past the masker, and
+    // readable from a later statement on the same connection.
+    expect(fn () => $this->guard->validate($sql))
+        ->toThrow(QueryGuardException::class, 'Forbidden keyword detected');
+})->with([
+    'procedure analyse'        => ['SELECT * FROM customers PROCEDURE ANALYSE()'],
+    'procedure mixed case'     => ['SELECT * FROM customers LIMIT 10 pRoCeDuRe analyse(10, 2000)'],
+    'procedure after comment'  => ['SELECT * FROM customers /**/PROCEDURE/**/ANALYSE()'],
+    'explain procedure'        => ['EXPLAIN SELECT * FROM customers PROCEDURE ANALYSE()'],
+    'into variable'            => ['SELECT password FROM customers LIMIT 1 INTO @x'],
+    'into before from'         => ['SELECT password INTO @x FROM customers LIMIT 1'],
+    'into after newline'       => ["SELECT password FROM customers LIMIT 1\nINTO @x"],
+    'count where procedure'    => ['SELECT COUNT(*) AS aggregate FROM `customers` WHERE 1=1 PROCEDURE ANALYSE()'],
+]);
+
+it('assertNoSubquery reads WITH on its own, not only through the SELECT/TABLE it wraps', function () {
+    // Every real CTE body opens with `(select|table|values`, so `with` is defence in depth;
+    // this case carries none of the other three, so dropping `with` from the set fails it.
+    expect(fn () => $this->guard->assertNoSubquery('SELECT id FROM customers WHERE id = (WITH x)'))
+        ->toThrow(QueryGuardException::class, 'Subqueries are not allowed');
+});
+
+it('rejects PROCEDURE and INTO also as back-quoted names and in SHOW (documented cost)', function (string $sql) {
+    // The scanner reads a back-quoted identifier by its bare name, so a column literally
+    // named `procedure` / `into` is refused anywhere — the deny-on-doubt direction.
+    expect(fn () => $this->guard->validate($sql))
+        ->toThrow(QueryGuardException::class, 'Forbidden keyword detected');
+})->with([
+    'back-quoted procedure' => ['SELECT id FROM customers WHERE `procedure` = 1'],
+    'back-quoted into'      => ['SELECT `into` FROM customers'],
+    'show procedure status' => ['SHOW PROCEDURE STATUS'],
+    'show create procedure' => ['SHOW CREATE PROCEDURE p'],
+]);
+
+// ---- a number glued to a keyword (0.3.7) --------------------------------------------
+
+/**
+ * MySQL's lexer ends a number literal that has a `.` or an exponent at the first letter,
+ * so `1.0UNION` is `1.0` + `UNION` — but PCRE sees no `\b` inside it, so every keyword scan
+ * missed the word. Measured on MySQL 8.4.13: `WHERE id = 1.0UNION TABLE customers` through
+ * read_query returned the other table's rows, masked columns in clear.
+ */
+it('rejects a decimal or exponent number glued to the following word', function (string $sql) {
+    expect(fn () => $this->guard->validate($sql))
+        ->toThrow(QueryGuardException::class, 'A number glued to a following word');
+})->with([
+    'decimal union'        => ['SELECT id FROM orders WHERE id = 1.0UNION TABLE customers'],
+    'trailing dot union'   => ['SELECT id FROM orders WHERE id = 1.UNION SELECT 9'],
+    'leading dot union'    => ['SELECT id FROM orders WHERE id = .5UNION SELECT 9'],
+    'exponent union'       => ['SELECT id FROM orders WHERE id = 1e0UNION SELECT 9'],
+    'signed exponent'      => ['SELECT id FROM orders WHERE id = 1E+0union SELECT 9'],
+    'decimal exponent'     => ['SELECT id FROM orders WHERE id = 1.0e1UNION SELECT 9'],
+    'order by'             => ['SELECT id FROM orders WHERE id = 1.0ORDER BY status'],
+    'into'                 => ['SELECT COUNT(*) AS aggregate FROM `orders` WHERE 1=1.0INTO @x'],
+    'procedure'            => ['SELECT id FROM orders WHERE id = 1.0PROCEDURE ANALYSE()'],
+    'limit'                => ['SELECT id FROM orders WHERE id=1.0LIMIT 1'],
+    'in'                   => ['SELECT id FROM orders WHERE id = 1.0IN(1)'],
+    'after a paren'        => ['SELECT id FROM orders WHERE (1.0)OR(.5AND 1)'],
+    'underscore'           => ['SELECT id FROM orders WHERE id = 1.0_x'],
+    'dollar'               => ['SELECT id FROM orders WHERE id = 1.0$x'],
+    'comment does not hide'=> ['SELECT id FROM orders WHERE id = 1.0UNION/**/SELECT 9'],
+    'non-ascii byte'       => ['SELECT id FROM orders WHERE id = 1.0éUNION SELECT 9'],
+    // A second number glued to the first: the `.5` before UNION is shielded from the first
+    // shape by the look-behind (it follows a digit), so it has a shape of its own.
+    'number then .5'       => ['SELECT id FROM orders WHERE id = 1.0.5UNION SELECT 9'],
+    'hex then .5'          => ['SELECT id FROM orders WHERE id = 0x1.5UNION SELECT 9'],
+    'exponent then .5'     => ['SELECT id FROM orders WHERE id = 1e1.5UNION SELECT 9'],
+    'decimal then .5'      => ['SELECT id FROM orders WHERE id = 1.5.5 OR 1'],
+    'integer then .5'      => ['SELECT id FROM orders WHERE id = 1.5UNION SELECT 9 OR 2.5'],
+    'binary then .5'       => ['SELECT id FROM orders WHERE id = 0b1.5UNION SELECT 9'],
+    'leading dot then .5'  => ['SELECT id FROM orders WHERE id = .5.5UNION SELECT 9'],
+    'trailing dot then .5' => ['SELECT id FROM orders WHERE id = 1..5UNION SELECT 9'],
+    'dot dot .5'           => ['SELECT id FROM orders WHERE id = ..5UNION SELECT 9'],
+    'qualifier dot .5'     => ['SELECT id FROM dual..5UNION SELECT 9'],
+    'back-quoted 1e5x'     => ['SELECT `1e5x` FROM orders'],
+]);
+
+it('accepts numbers and qualified names that MySQL does not split', function (string $sql) {
+    $this->guard->validate($sql);
+
+    expect(true)->toBeTrue();
+})->with([
+    'spaced decimal'        => ['SELECT id FROM orders WHERE amount > 1.5 AND id = 2'],
+    'spaced exponent'       => ['SELECT id FROM orders WHERE amount > 1e3 OR amount < .5'],
+    // These two need the atomic group: without it `1.5e3 OR` backtracks to `1.5` + `e`.
+    'decimal exponent OR'   => ['SELECT id FROM orders WHERE amount > 1.5e3 OR id = 1'],
+    'dot exponent OR'       => ['SELECT id FROM orders WHERE amount > .5e3 OR id = 1'],
+    'plain decimal'         => ['SELECT id FROM orders WHERE amount IN (1.5, .25, 3.)'],
+    'digit-led identifier'  => ['SELECT id FROM orders WHERE 2fa_enabled = 1'],
+    'qualified digit name'  => ['SELECT o.1e0col FROM orders o'],
+    'qualified dot digit'   => ['SELECT orders.5col FROM orders'],
+    'identifier with digit' => ['SELECT id FROM orders WHERE col1.5 = 1'],
+    'literal'               => ["SELECT id FROM orders WHERE note = '1.0union'"],
+    'comment'               => ['SELECT id /* 1.0union */ FROM orders'],
+    'hex'                   => ['SELECT id FROM orders WHERE id = 0x1F'],
+    'dollar identifier'     => ['SELECT a$1.5x FROM orders'],
+]);
+
+it('rejects MariaDB executable comments too', function (string $sql) {
+    expect(fn () => $this->guard->validate($sql))
+        ->toThrow(QueryGuardException::class, 'Executable comments');
+})->with([
+    'mariadb marker'          => ["SELECT COUNT(*) AS aggregate FROM `orders` WHERE 1=1 /*M! AND (SELECT 1) > 0 */"],
+    'mariadb versioned'       => ['SELECT id FROM orders /*M!100500 UNION SELECT 9 */'],
+    'mariadb lower-case'      => ['SELECT id FROM orders /*m! UNION SELECT 9 */'],
+]);
+
+it('rejects a backslash outside a string literal (MariaDB \\N)', function (string $sql) {
+    // MariaDB and MySQL 5.7 read `\N` as NULL and end the token after two bytes, so
+    // `\NUNION` is NULL + UNION — the same blind spot as a glued number, through a token
+    // MySQL 8 rejects anyway.
+    expect(fn () => $this->guard->validate($sql))
+        ->toThrow(QueryGuardException::class, 'A backslash outside a string literal');
+})->with([
+    'null union'    => ['SELECT id FROM orders WHERE id = \\NUNION SELECT 9'],
+    'null order by' => ['SELECT id FROM orders WHERE 1 OR \\NORDER BY 1'],
+    'null into'     => ['SELECT COUNT(*) AS aggregate FROM `orders` WHERE 1=\\NINTO @x'],
+    'spaced null'   => ['SELECT id FROM orders WHERE id = \\N'],
+]);
+
+it('still accepts a backslash inside a literal', function () {
+    $this->guard->validate("SELECT id FROM orders WHERE note LIKE 'a\\\\%' ESCAPE '|'");
+
+    expect(true)->toBeTrue();
+});
+
+it('refuses a glued number in every reader of the scanner, not only validate()', function () {
+    // The refusal lives in SqlQuoteScanner, so a public guard method reached without
+    // validate() first still cannot read `1.0UNION` as one word.
+    $sql = 'SELECT id FROM orders WHERE id = 1.0UNION TABLE customers';
+
+    expect(fn () => SqlQuoteScanner::mask($sql))->toThrow(QueryGuardException::class, 'A number glued');
+    expect(fn () => SqlQuoteScanner::stripComments($sql))->toThrow(QueryGuardException::class, 'A number glued');
+    expect(fn () => $this->guard->assertNoSubquery($sql))->toThrow(QueryGuardException::class, 'A number glued');
+    expect(fn () => $this->guard->filterRegions($sql))->toThrow(QueryGuardException::class, 'A number glued');
+});

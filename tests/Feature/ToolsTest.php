@@ -1467,3 +1467,147 @@ it('order.inspect returns a masked record once configured', function () {
     expect($order['password'])->toBe('[masked]');
     expect($order['name'])->toBe('Jan');
 });
+
+// ---- 0.3.7: query expressions that do not start with SELECT ------------------------
+
+/** The refused call's trail row, asserted to be the ONE row this call added. */
+function refusalTrail(int $before): array
+{
+    expect(DB::connection('mcp_ctl')->table('mcp_audit_log')->count())->toBe($before + 1);
+
+    $entry = DB::connection('mcp_ctl')->table('mcp_audit_log')->latest('id')->first();
+    $params = json_decode((string) $entry->parameters, true);
+
+    expect($params['outcome'])->toBe('rejected')
+        ->and($params['refusal'])->toBeString()->not->toBe('');
+
+    return [$params, (string) $entry->parameters];
+}
+
+it('read_query refuses a TABLE / VALUES subquery and leaves a refusal trail', function (string $sql, string $message) {
+    test()->actingAs(readAccount(), 'mcp');
+    $before = DB::connection('mcp_ctl')->table('mcp_audit_log')->count();
+
+    // `(TABLE customers …)` returns every column — `password` included — without naming
+    // one, so the masked-column scan has nothing to find and a row comparison against
+    // literals bisects the hidden value. The probe values must not reach the trail.
+    $response = callTool(app(ReadQueryTool::class), ['sql' => $sql]);
+
+    expect($response->isError())->toBeTrue();
+    expect((string) $response->content())->toContain($message);
+
+    [, $raw] = refusalTrail($before);
+    expect($raw)->not->toContain('s3cr')->not->toContain('9876543');
+})->with([
+    'where row oracle' => ["SELECT id FROM customers WHERE (1,'Jan','jan@decocode.pl','s3cr',NULL) < (TABLE customers ORDER BY id DESC LIMIT 1)", 'Subqueries are not allowed'],
+    'comment between'  => ["SELECT id FROM customers WHERE (1,'s3cr') < (/**/TABLE customers LIMIT 1)", 'Subqueries are not allowed'],
+    'projection'       => ["SELECT id, (TABLE customers LIMIT 1) FROM customers WHERE id = 9876543", 'Subqueries are not allowed'],
+    'order by'         => ["SELECT id FROM customers WHERE id <> 9876543 ORDER BY (TABLE customers LIMIT 1)", 'Subqueries are not allowed'],
+    'group by'         => ["SELECT id FROM customers WHERE id <> 9876543 GROUP BY (TABLE customers LIMIT 1)", 'Subqueries are not allowed'],
+    'having'           => ["SELECT id FROM customers HAVING ('s3cr') < (TABLE customers LIMIT 1)", 'Subqueries are not allowed'],
+    'values row'       => ["SELECT id FROM customers WHERE id IN (VALUES ROW(9876543))", 'Subqueries are not allowed'],
+    'explain prefix'   => ["EXPLAIN SELECT id FROM customers WHERE (1,'s3cr') < (TABLE customers LIMIT 1)", 'Subqueries are not allowed'],
+    'procedure'        => ["SELECT * FROM customers WHERE id <> 9876543 PROCEDURE ANALYSE()", 'Forbidden keyword detected: procedure'],
+    'into variable'    => ["SELECT password FROM customers WHERE id <> 9876543 LIMIT 1 INTO @x", 'Forbidden keyword detected: into'],
+]);
+
+it('count_rows refuses a TABLE / VALUES subquery in the WHERE fragment and leaves a refusal trail', function (string $where, string $message) {
+    test()->actingAs(readAccount(), 'mcp');
+    $before = DB::connection('mcp_ctl')->table('mcp_audit_log')->count();
+
+    // The fragment names no masked column of the counted table, so before 0.3.7 nothing
+    // refused it: the count became a bisection oracle over every column of `customers`.
+    $response = callTool(app(CountRowsTool::class), ['table' => 'customers', 'where' => $where]);
+
+    expect($response->isError())->toBeTrue();
+    expect((string) $response->content())->toContain($message);
+
+    [$params, $raw] = refusalTrail($before);
+    expect($params['where'])->toContain('?');
+    expect($raw)->not->toContain('s3cr');
+})->with([
+    // The ORDER BY inside the subquery already tripped the injected-clause check before
+    // 0.3.7; without it (a one-row table, or LIMIT 1 on the natural order) nothing did.
+    'row oracle'      => ["(1,'Jan','jan@decocode.pl','s3cr',NULL) < (TABLE customers LIMIT 1)", 'Subqueries are not allowed'],
+    'row oracle with order by' => ["(1,'Jan','jan@decocode.pl','s3cr',NULL) < (TABLE customers ORDER BY id DESC LIMIT 1)", 'may only be a boolean expression'],
+    'newline between' => ["(1,'s3cr') < (\nTABLE `customers` LIMIT 1)", 'Subqueries are not allowed'],
+    'mixed case'      => ["(1,'s3cr') < (tAbLe customers LIMIT 1)", 'Subqueries are not allowed'],
+    'exists'          => ["EXISTS(TABLE customers) AND 's3cr' <> ''", 'Subqueries are not allowed'],
+    'values row'      => ["id IN (VALUES ROW(1)) AND 's3cr' <> ''", 'Subqueries are not allowed'],
+    'procedure'       => ["1=1 AND 's3cr' <> '' PROCEDURE ANALYSE()", 'Forbidden keyword detected: procedure'],
+]);
+
+it('read_query and count_rows still accept a literal that spells a TABLE subquery', function () {
+    test()->actingAs(readAccount(), 'mcp');
+
+    // The literal is DATA: SqlQuoteScanner locates it, so the scan never reads it as SQL.
+    $read = callTool(app(ReadQueryTool::class), [
+        'sql' => "SELECT id FROM customers WHERE name <> '(TABLE customers)' AND name <> 'procedure into'",
+    ]);
+    $count = callTool(app(CountRowsTool::class), [
+        'table' => 'customers',
+        'where' => "name <> '( values row(1))' AND name <> '(with x)'",
+    ]);
+
+    expect($read->isError())->toBeFalse();
+    expect($count->isError())->toBeFalse();
+    expect((string) $count->content())->toContain('"count":1');
+});
+
+it('refuses a number glued to a keyword in both tools and leaves a refusal trail', function (string $tool, array $args) {
+    test()->actingAs(readAccount(), 'mcp');
+    $before = DB::connection('mcp_ctl')->table('mcp_audit_log')->count();
+
+    // MySQL splits `1.0UNION` into a number and a keyword; `\b` does not, so before 0.3.7
+    // no keyword scan saw the UNION (measured on 8.4.13: another table's rows, unmasked).
+    $response = callTool(app($tool), $args);
+
+    expect($response->isError())->toBeTrue();
+    expect((string) $response->content())->toContain('A number glued to a following word');
+
+    [, $raw] = refusalTrail($before);
+    expect($raw)->not->toContain('9876543');
+})->with([
+    'read_query union' => [ReadQueryTool::class, ['sql' => 'SELECT id, name FROM customers WHERE id = 1.0UNION SELECT id, password FROM customers WHERE id <> 9876543']],
+    'count_rows into'  => [CountRowsTool::class, ['table' => 'customers', 'where' => '1=1.0INTO @x']],
+    'count_rows union' => [CountRowsTool::class, ['table' => 'customers', 'where' => 'id <> 9876543 AND 1=0.0UNION ALL SELECT COUNT(*) FROM customers']],
+]);
+
+it('refuses a backslash outside a literal in both tools (MariaDB \\N)', function (string $tool, array $args) {
+    test()->actingAs(readAccount(), 'mcp');
+    $before = DB::connection('mcp_ctl')->table('mcp_audit_log')->count();
+
+    $response = callTool(app($tool), $args);
+
+    expect($response->isError())->toBeTrue();
+    expect((string) $response->content())->toContain('A backslash outside a string literal');
+    refusalTrail($before);
+})->with([
+    'read_query' => [ReadQueryTool::class, ['sql' => 'SELECT id, name FROM customers WHERE id = \\NUNION SELECT id, password FROM customers']],
+    'count_rows' => [CountRowsTool::class, ['table' => 'customers', 'where' => "1=\\NUNION SELECT COUNT(*) FROM customers WHERE name < 'K'"]],
+]);
+
+it('refuses a MariaDB executable comment in both tools and leaves a refusal trail', function (string $tool, array $args) {
+    test()->actingAs(readAccount(), 'mcp');
+    $before = DB::connection('mcp_ctl')->table('mcp_audit_log')->count();
+
+    $response = callTool(app($tool), $args);
+
+    expect($response->isError())->toBeTrue();
+    expect((string) $response->content())->toContain('Executable comments');
+    refusalTrail($before);
+})->with([
+    'read_query' => [ReadQueryTool::class, ['sql' => "SELECT id FROM customers WHERE 1=1 /*M! AND name < 'K' */"]],
+    'count_rows' => [CountRowsTool::class, ['table' => 'customers', 'where' => "1=1 /*M! AND (SELECT COUNT(*) FROM customers WHERE name < 'K') > 0 */"]],
+]);
+
+it('count_rows still counts with an ordinary comment in the WHERE fragment', function () {
+    test()->actingAs(readAccount(), 'mcp');
+
+    // The statement runs with comments blanked (as read_query does). `#` is the probe:
+    // sqlite has no `#` comment, so this fails if count_rows ever sends the raw statement.
+    $response = callTool(app(CountRowsTool::class), ['table' => 'customers', 'where' => 'id = 1 # note']);
+
+    expect($response->isError())->toBeFalse();
+    expect((string) $response->content())->toContain('"count":1');
+});

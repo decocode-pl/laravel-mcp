@@ -3,6 +3,57 @@
 All notable changes to `decocode/laravel-mcp` are documented here.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.3.7] - 2026-12-01
+
+**Upgrade on every installation.** This release closes four guard bypasses present in every earlier
+release. Each one let a crafted statement reach the database past the masking and predicate guards,
+which can disclose masked values. The database-level SELECT-only grant still bounds the impact to
+disclosure. Full technical write-up is kept private until installations have upgraded.
+
+### Security — subqueries that do not start with `SELECT`
+The subquery guard recognised only `(select`. A query expression may also open with `TABLE`, `VALUES`
+or `WITH` (MySQL 8.0.19+), which named no column for the masked-column scans to find.
+
+- **Fix:** a `(` followed (after any whitespace or comment) by `SELECT`, `TABLE`, `VALUES` or `WITH` is
+  refused, read off the shared normal form (literals and comments blanked, case folded). Message
+  unchanged: `Subqueries are not allowed`.
+- **Cost:** a back-quoted identifier literally named `` `table` ``, `` `values` ``, `` `with` `` or
+  `` `select` `` directly inside parentheses is refused too.
+- `PROCEDURE` and bare `INTO` are now forbidden keywords outside literals, in both tools. **Cost:** this
+  also refuses a back-quoted column named `` `procedure` `` / `` `into` `` and `SHOW PROCEDURE STATUS` /
+  `SHOW CREATE PROCEDURE`, which earlier releases let through.
+
+### Security — a number glued to a following word
+The keyword scans find words by `\b`, which sees no boundary where the SQL lexer ends a decimal or
+exponent number at the first letter. A keyword glued to such a number was invisible to every scan.
+
+- **Fix:** `SqlQuoteScanner`, which every guard reads through, refuses a decimal or exponent number
+  glued to a following word, unless the number continues an identifier or a qualified name (`t.5col`
+  stays accepted). Also refused: a number directly followed by `.digit`, and a dot directly before
+  `.digit`. Message: `A number glued to a following word is not allowed; separate them with a space.`
+- **Cost:** a back-quoted identifier shaped like such a number (`` `1e5x` ``), a digit-led column behind
+  a back-quoted qualifier (`` `o`.5col `` — unquoted `o.5col` is accepted), and a user variable named
+  like `@a..5` are refused.
+
+### Security — a backslash outside a string literal (MariaDB `\N`)
+MariaDB (and MySQL 5.7) read `\N` outside a literal as `NULL`, which could hide a following keyword in
+the same way. MariaDB is the engine of most installations, so treat this one as urgent there.
+
+- **Fix:** a backslash outside a string literal is refused (MySQL 8 rejects it anyway). Message:
+  `A backslash outside a string literal is not allowed (MariaDB reads \N as NULL); write NULL.`
+
+### Security — MariaDB executable comments
+The executable-comment refusal knew only MySQL's `/*!…*/`, and `count_rows` sent the statement to the
+server with its comments.
+
+- **Fix:** `/*M!` is refused too (case-insensitive), and `count_rows` executes the comment-stripped
+  statement, as `read_query` does. Message (both tools):
+  ``Executable comments (MySQL `/*!…*/`, MariaDB `/*M!…*/`) are not allowed.``
+
+Every refusal in this release is a `QueryGuardException`, so it leaves an `outcome: rejected` row in
+`mcp_audit_log` with the statement stored as a skeleton (0.3.6); tests pin that for both tools.
+Verified against MySQL 8.4.13; MariaDB behaviour is taken from its documentation and lexer.
+
 ## [0.3.6] - 2026-07-31
 
 ### Security — `schema_describe` did not validate its table name (SQL injection)

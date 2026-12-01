@@ -75,6 +75,41 @@ final class SqlQuoteScanner
     private const REFUSED_BYTES = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11"
         ."\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f";
 
+    /**
+     * A number literal whose end MySQL's lexer finds and PCRE's `\b` does not, read off the
+     * mask (literal content and comments blanked, lower-cased) inside assertUnambiguous().
+     *
+     * Every keyword scan in this package finds a word by `\b`, and PCRE sees no boundary
+     * inside `1.0union`. MySQL's lexer does: a number literal that contains a `.` or an
+     * exponent ends at the first letter, so `1.0UNION`, `1.UNION`, `.5UNION`, `1e0UNION` and
+     * `1.0e1UNION` are a number and a keyword (measured on 8.4.13 — `WHERE id = 1.0UNION
+     * TABLE customers` returned the other table's rows unmasked). A plain digit run glued to
+     * a letter (`1union`) and `0x1…` / `0b1…` are identifiers to MySQL, and to `\b` too, so
+     * they are not this class. Three shapes are refused:
+     *  - a decimal or exponent number glued to a following word (`[a-z_$]` or a non-ASCII
+     *    byte);
+     *  - ANY number directly followed by `.digit` (`1.0.5UNION`, `0x1.5UNION`, `1e1.5UNION`):
+     *    the second number is a `.5` the first shape would otherwise skip because of the
+     *    look-behind. MySQL rejects two adjacent numbers today, but that is grammar standing
+     *    in for a check, which is exactly what this guard replaces.
+     *  - a dot directly before a `.digit` (`..5UNION`, `dual..5UNION`), with no look-behind:
+     *    MySQL reads `.` + `.5` + `UNION` and rejects it today, again by grammar alone.
+     *    Cost: a user variable whose name has dots before a digit (`@a..5`) is refused too.
+     * The preceding character must not continue an identifier or a qualified name
+     * (`t.5union`, `o.1e0union` are column names), which the look-behind excludes. Numbers
+     * are matched ATOMICALLY: without it the engine backtracks out of a fraction or an
+     * exponent and reads `1.5e3 OR` as `1.5` glued to `e`, or `1.5` as `1` before `.5`.
+     * Anything matched is refused: no diagnostic query needs `1.0AND`, and inserting the
+     * space the lexer implies would hand every scanner a different string from the one the
+     * server reads. Checked HERE rather than in QueryGuard::validate() so that every reader
+     * of this class's spans — mask(), stripComments(), the predicate guard's verdict —
+     * inherits the refusal by construction, not by the order its caller happens to run in.
+     */
+    private const GLUED_NUMBER = '/(?<![a-z0-9_$.])(?:'
+        .'(?>(?:\d+\.\d*|\.\d+)(?:e[+-]?\d+)?|\d+e[+-]?\d+)[a-z_$\x80-\xff]'
+        .'|(?>0x[0-9a-f]+|0b[01]+|\d+(?:\.\d*)?(?:e[+-]?\d+)?|\.\d+(?:e[+-]?\d+)?)\.\d'
+        .')|\.\.\d/';
+
     public const LITERAL = 'literal';
 
     public const IDENTIFIER = 'identifier';
@@ -94,14 +129,24 @@ final class SqlQuoteScanner
      * literals are. Two readings of one string is the drift this class exists to remove,
      * so it is the only reading there is.
      *
-     * @throws QueryGuardException when the two escaping rules disagree, a quote or comment
-     *                             is left open, or a back-quoted identifier is not one
+     * @throws QueryGuardException whenever assertUnambiguous() refuses the statement
      */
     public static function mask(string $sql): string
     {
+        return self::applyMask($sql, self::assertUnambiguous($sql));
+    }
+
+    /**
+     * mask() over spans already verified, so assertUnambiguous() can read the same normal
+     * form without recursing into itself.
+     *
+     * @param  list<array{int, int, string}>  $spans
+     */
+    private static function applyMask(string $sql, array $spans): string
+    {
         $masked = $sql;
 
-        foreach (self::assertUnambiguous($sql) as [$offset, $length, $kind]) {
+        foreach ($spans as [$offset, $length, $kind]) {
             if ($kind === self::IDENTIFIER) {
                 // Keep the name, blank the quotes: `` `abc` `` → ` abc `. The name has already
                 // been checked to be an identifier, so nothing inside can read as structure.
@@ -146,7 +191,10 @@ final class SqlQuoteScanner
     }
 
     /**
-     * Scan under both escaping rules and require them to agree; return the spans.
+     * Scan under both escaping rules and require them to agree; return the spans. Also the
+     * single place that refuses control bytes, a backslash or a double quote outside a
+     * literal (via scan()), a back-quoted identifier that is not one, and a number glued to
+     * the next word — the refusals every `\b` keyword scan downstream relies on.
      *
      * Public so a caller that only needs the VERDICT (the predicate guard, which keeps its
      * own collapsing for shape matching) can get it without also taking this class's normal
@@ -155,7 +203,9 @@ final class SqlQuoteScanner
      *
      * @return list<array{int, int, string}> [offset, length, kind]
      *
-     * @throws QueryGuardException
+     * @throws QueryGuardException on a control byte, an unterminated or mode-dependent quote,
+     *                             a structural double quote or backslash, an identifier that
+     *                             is not one, or a number glued to the next word
      */
     public static function assertUnambiguous(string $sql): array
     {
@@ -207,6 +257,11 @@ final class SqlQuoteScanner
             }
         }
 
+        // Last, on the verified spans: a number glued to the next word (see GLUED_NUMBER).
+        if (Pcre::matches(self::GLUED_NUMBER, strtolower(self::applyMask($sql, $withEscapes)))) {
+            throw new QueryGuardException('A number glued to a following word is not allowed; separate them with a space.');
+        }
+
         return $withEscapes;
     }
 
@@ -236,7 +291,7 @@ final class SqlQuoteScanner
      *
      * @return list<array{int, int, string}>|null
      *
-     * @throws QueryGuardException on a structural double quote
+     * @throws QueryGuardException on a structural double quote or backslash
      */
     private static function scan(string $sql, bool $backslashEscapes): ?array
     {
@@ -277,6 +332,17 @@ final class SqlQuoteScanner
                     'A double quote outside a string literal is not allowed — MySQL reads "x" as a '
                     .'string or as an identifier depending on sql_mode, so it cannot be read one way '
                     ."safely. Use ' for values and back-ticks for identifiers."
+                );
+            }
+
+            // Outside a literal a backslash has no meaning on MySQL 8 (syntax error), but
+            // MariaDB and MySQL 5.7 lex `\N` as NULL and end the token after two bytes, so
+            // `\NUNION` is NULL followed by UNION — invisible to every `\b` scan downstream.
+            // Refused for the same reason as the double quote: no single reading is safe.
+            if ($char === '\\') {
+                throw new QueryGuardException(
+                    'A backslash outside a string literal is not allowed (MariaDB reads \\N as NULL); '
+                    .'write NULL.'
                 );
             }
 

@@ -27,7 +27,26 @@ class QueryGuard
         'update', 'delete', 'drop', 'alter', 'create',
         'grant', 'revoke', 'call', 'rename', 'handler', 'attach',
         'into outfile', 'into dumpfile', 'load_file', 'load data',
+        // 0.3.7. Neither has a place in a diagnostic read, and both move a value past the
+        // masker without naming it in a projection the guards inspect:
+        //  - `PROCEDURE ANALYSE()` (MariaDB; MySQL before 8.0) answers with every column's
+        //    real min/max under result columns named `Min_value` / `Max_value`, which no
+        //    masking rule keys on;
+        //  - `INTO @var` stores a row instead of returning it, so it is never masked, and a
+        //    later statement on the same connection can test the variable against literals.
+        // Bare `into` subsumes the two phrases above; they stay for their clearer message.
+        'procedure', 'into',
     ];
+
+    /**
+     * The keywords that can OPEN a query expression, i.e. what may follow the `(` of a
+     * subquery. This is a closed set fixed by the grammar, not a list of spellings someone
+     * thought of: in MySQL 8.4 a query expression is `[WITH …] query_primary`, a
+     * query_primary is SELECT, TABLE (8.0.19+) or VALUES (8.0.19+), and anything else
+     * after the paren is another paren, which the same pattern then reads. MariaDB adds
+     * nothing outside this set (its table value constructor is also VALUES).
+     */
+    private const QUERY_EXPRESSION_STARTS = 'select|table|values|with';
 
     /**
      * @var list<string>
@@ -252,18 +271,34 @@ class QueryGuard
     }
 
     /**
-     * Reject any subquery `(SELECT …)` anywhere in the SQL. A subquery in FROM carries
-     * its own uninspected projection (`FROM (SELECT password AS x …) t` renames PII past
-     * the masker); a subquery in a WHERE fragment queries ANOTHER table, but the oracle
-     * guard resolves masking under the OUTER/counted table, so a per-table masked column
+     * Reject any subquery anywhere in the SQL. A subquery in FROM carries its own
+     * uninspected projection (`FROM (SELECT password AS x …) t` renames PII past the
+     * masker); a subquery in a WHERE fragment queries ANOTHER table, but the oracle guard
+     * resolves masking under the OUTER/counted table, so a per-table masked column
      * (`customers.name` inside a subquery over `orders`) slips past and the row count
      * becomes an oracle for it. Both read_query (via guardProjection) and count_rows
-     * (whose user WHERE fragment could smuggle one) share this. Scans string-literal-
-     * stripped SQL, so a literal `'(select …)'` value does not trip it.
+     * (whose user WHERE fragment could smuggle one) share this.
+     *
+     * A subquery is a `(` followed by a query expression — and since MySQL 8.0.19 that
+     * need not start with SELECT. Until 0.3.7 this matched `(select` only, so
+     * `(1,'a',…) < (TABLE histories ORDER BY id DESC LIMIT 1)` passed: `TABLE t` returns
+     * EVERY column of `t` without naming one, so the masked-column scans had nothing to
+     * find, and a row comparison against literals bisects the full value of a masked
+     * column. Matching the closed set of keywords that can open a query expression (see
+     * QUERY_EXPRESSION_STARTS) closes the class rather than the spelling.
+     *
+     * Reads the shared normal form: literal CONTENT blanked by SqlQuoteScanner (so a value
+     * `'(table x)'` does not trip it), comments blanked and whitespace collapsed (so a
+     * comment or a newline between the paren and `TABLE` reads as `( table`), lower-cased.
+     * A statement the scanner cannot read unambiguously is refused there, and a regex
+     * failure is refused by Pcre — there is no path on which doubt reads as "no subquery".
+     * A back-quoted identifier is read by its bare name, so a column literally named
+     * `` `table` `` in parentheses is refused too: the deny-on-doubt direction, and the same
+     * trade `(select` always made.
      */
     public function assertNoSubquery(string $sql): void
     {
-        if (Pcre::matches('/\(\s*select\b/', $this->normalize($sql))) {
+        if (Pcre::matches('/\(\s*('.self::QUERY_EXPRESSION_STARTS.')\b/', $this->normalize($sql))) {
             throw new QueryGuardException('Subqueries are not allowed; query one table at a time.');
         }
     }
@@ -675,8 +710,10 @@ class QueryGuard
      */
     private function assertNoExecutableComments(string $rawSql): void
     {
-        if (str_contains($rawSql, '/*!')) {
-            throw new QueryGuardException('MySQL executable comments are not allowed in read_query.');
+        // MariaDB executes `/*M!…*/` (and `/*M!######…*/`) the same way; the marker is
+        // matched case-insensitively because the bytes, not a parser, decide here.
+        if (str_contains($rawSql, '/*!') || stripos($rawSql, '/*m!') !== false) {
+            throw new QueryGuardException('Executable comments (MySQL `/*!…*/`, MariaDB `/*M!…*/`) are not allowed.');
         }
     }
 
