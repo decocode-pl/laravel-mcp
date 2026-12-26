@@ -59,6 +59,9 @@ MCP_OAUTH_OPERATOR_GATE=mcp-operator   # Gate ability; or set mcp.oauth.operator
 MCP_OAUTH_OPERATOR_LOGIN_ROUTE=login   # where to bounce an unauthenticated operator
 # MCP_OAUTH_REDIRECT_ALLOWLIST defaults to the claude.ai/claude.com callbacks
 
+# Passport — applies with channel B off too, because Passport publishes its routes on install
+MCP_OAUTH_DEVICE_GRANT_ENABLED=false   # only `true` turns Passport's device flow on (see below)
+
 # IP allowlist — on by default, local only
 MCP_IP_ALLOWLIST_ENABLED=true
 MCP_IP_ALLOWLIST=127.0.0.1,::1
@@ -70,6 +73,13 @@ MCP_IP_ALLOWLIST=127.0.0.1,::1
 composer require decocode/laravel-mcp
 php artisan mcp:install
 ```
+
+> **Known limitation:** Composer 2.9 and later refuse a first install, because every `laravel/mcp` 0.8
+> release, the line this package requires, has published security advisories. Two of them concern the MCP
+> client, which this package does not use. The third (GHSA-mx2h-h55v-pm44) concerns OAuth redirects, so it
+> matters wherever the app registers `Mcp::oauthRoutes()`, also with channel B off. Do not turn Composer's
+> blocking off for the whole app: except those advisories only, by ID, and only after you have judged the
+> risk. An existing installation updates with the command given in the CHANGELOG.
 
 `mcp:install` publishes config + migrations, runs the migrations, and prints the manual steps
 (the `mcp` auth guard for `config/auth.php` and the `routes/ai.php` entries) — these are printed
@@ -109,12 +119,12 @@ first two verbatim:
 
 > **PREREQUISITE — Passport must be dedicated to MCP in this app.** Channel B configures Passport
 > **globally**, so enabling it in an app that also uses Passport for its own OAuth will disrupt that
-> OAuth. Concretely, with `http.enabled` + `manage_passport` (default on) the package sets: **(1)**
-> the consent view — bound as a callback so only MCP connectors (redirect on the allowlist) get the
-> MCP screen and other clients keep the default `passport::authorize`; **(2)** global token lifetimes
-> (1d / 30d / 90d) for **all** Passport tokens; and you must set **(3)** `passport.guard = mcp_web`
-> globally, which changes the OAuth resource owner for the whole app. If Passport is shared, either
-> separate the concerns first or set `mcp.oauth.manage_passport=false` and wire Passport yourself.
+> OAuth. Concretely, with `http.enabled` + `manage_passport` (default on) the package sets **(1)** the
+> MCP consent screen and **(2)** global token lifetimes (1d / 30d / 90d) for **all** Passport tokens;
+> and you must set **(3)** `passport.guard = mcp_web` globally, which changes the OAuth resource owner
+> for the whole app. If Passport is shared, either separate the concerns first or set
+> `mcp.oauth.manage_passport=false` and wire Passport yourself. Two more settings apply even with
+> channel B off — see [Passport routes](#passport-routes-also-with-channel-b-off).
 
 `php artisan mcp:install --with-oauth` scaffolds channel B: it publishes the consent view and prints
 the wiring. The package ships the whole operator-authorization layer — an operator middleware, the
@@ -136,14 +146,114 @@ consent screen, the redirect allowlist and the Passport bootstrap — so you onl
 5. **`MCP_HTTP_ENABLED=true`** + a public HTTPS endpoint (a dedicated domain or a tunnel), and point
    `mcp.oauth.account` at the provisioned service account.
 
-The consent screen is **always shown — never auto-approved.** Client registration is public + dynamic,
-so a silent approve would let one phished operator click authorize an attacker's client; the redirect
-allowlist pins the delivery channel (claude.ai), the consent click pins the recipient. The package
-applies this Passport bootstrap automatically when channel B is on (opt out with
-`mcp.oauth.manage_passport=false`). Make your own RODO/GDPR decisions on what to mask.
+With the operator gate from step 3 wired, the consent screen is **always shown — never auto-approved.**
+Client registration is public + dynamic, so a silent approve would let one phished operator click
+authorize an attacker's client; the redirect allowlist pins the delivery channel (claude.ai), the
+consent click pins the recipient. The consent screen and the token lifetimes apply once channel B is
+on. Make your own RODO/GDPR decisions on what to mask.
 
 > Channel A is repeatable and mostly config. Channel B adds the wiring above — five steps, one of them
 > the operator hook.
+
+### Passport routes (also with channel B off)
+
+Passport registers its public `/oauth/*` routes as soon as this package is installed, whether or not
+channel B is on, and Passport 13 ships no views for them. Unless the app opts out with
+`MCP_OAUTH_MANAGE_PASSPORT=false`, the package therefore always does two things:
+
+- **The device authorization flow is off.** MCP never uses it, and without views `GET /oauth/device`
+  answers 500. If your app drives that flow itself, set `MCP_OAUTH_DEVICE_GRANT_ENABLED=true` — only
+  `true` counts; `1`, `on` or `yes` leave it off — **and bind both device views**
+  (`Passport::deviceUserCodeView()`, `Passport::deviceAuthorizationView()`). The package ships
+  neither, so without them the 500 comes back. An app with a published `config/mcp.php` must also add
+  the `device_grant_enabled` key to its `oauth` block; until then the variable has no effect.
+- **`/oauth/authorize` always has a view bound, and refuses instead of failing:**
+
+  | Client | Channel B on | Channel B off |
+  |---|---|---|
+  | MCP connector, requesting an allowlisted `redirect_uri` | MCP consent screen | 403 |
+  | MCP connector, any other or no `redirect_uri` | 403 | 403 |
+  | Any other client | the app's `passport::authorize` view, or 403 if it has none | same |
+
+  A client counts as an MCP connector when a redirect it registered, or the one it requests, is on
+  the allowlist. The operator gate, where wired, runs first and refuses every request without an
+  allowlisted `redirect_uri`, whoever the client is.
+
+  The table describes the screen. In an app **without** the operator gate, Passport skips the screen for
+  a client the signed-in user has already approved and whose token is still valid. With the gate wired
+  the screen is never skipped, whatever the state of channel B.
+
+  **Turning channel B off does not disconnect a connector that is already connected**: its tokens stay
+  valid. Disable its account to cut it off (`mcp:account:revoke <account> --disable`, every tool call is
+  refused from then on). `mcp:token:revoke` is not enough here: it leaves the connector's refresh
+  token valid, and on Passport 13 it does not see tokens of a client without a `provider` at all.
+
+`/oauth/authorize` still depends on the app for two things. Without either one it answers 500:
+
+- **Passport keys** (`php artisan passport:keys`). Quick check after a deployment: opened without
+  parameters, the route answers 400. Where the operator gate is wired it answers first (403, or a
+  redirect to the login), so check the keys there by opening the authorize URL of a real connector as
+  an operator.
+- **A `login` route**, or `redirectGuestsTo()` in `bootstrap/app.php`. Passport sends a guest there
+  before any view is chosen, unless the operator gate has already handled the request.
+
+**An app with its own authorization view** has two ways to provide it:
+
+- Define the `passport::authorize` view (preferred: connectors still go through the table above).
+  Passport 12 registers the `passport` view namespace itself; on Passport 13 the app must do it, e.g.
+  `View::addNamespace('passport', resource_path('views/vendor/passport'))`. Without that the file is
+  not found and the client gets 403.
+- Call `Passport::authorizationView()` in a service provider's `boot()`. App providers boot after
+  package providers, so that binding wins; one made in `register()` is overwritten. It **replaces the
+  package's callback for every client, MCP connectors included**, so it must refuse them itself. Pass a
+  closure, because a view name leaves no place to refuse, and drop the request Passport has already
+  stored: on Passport 12 a 403 alone leaves it in the session, and a plain `POST /oauth/authorize` from
+  there still issues a code. A connector can then not be connected at all, so with channel B on use the
+  first way.
+
+  ```php
+  use Decocode\LaravelMcp\Security\RedirectAllowlist;
+  use Laravel\Passport\Passport;
+
+  Passport::authorizationView(function (array $parameters) {
+      ['client' => $client, 'request' => $request] = $parameters;
+
+      if (RedirectAllowlist::isMcpClient($client, RedirectAllowlist::requested($request))) {
+          $request->session()->forget(['authToken', 'authRequest']);
+
+          return response('This client is not authorized here.', 403);
+      }
+
+      return response()->view('oauth.authorize', $parameters); // your own view
+  });
+  ```
+
+#### Sessions, approvals and tokens
+
+**On Passport 12 a request stays in the session after the user answers it, "Deny" included.** Until the
+session ends or another request replaces it, a further `POST /oauth/authorize` from that session issues a
+code to the same client, even one the user has just denied. The POST still goes through the app's CSRF
+protection, so another site cannot send it. The package does not change that. Passport 13 requires
+`auth_token` and uses the stored request once.
+
+**Taking the operator role away from someone:** end their session too. The operator gate checks only the
+GET, so a consent screen opened before still accepts an approval (on Passport 12, any number of them).
+A connector they have already connected keeps working; see above how to cut it off.
+
+> **If any user of the app can get a Passport token, give every OAuth client a `provider`** (the
+> `oauth_clients.provider` column). That is the case when the app has its own Passport guard or
+> authorization view, and always on Passport 12, whose JSON API lets a signed-in user issue one.
+> Passport accepts a client without a provider on every guard and looks the account up by the id in
+> the token alone. So a token of app user 1 could be read as MCP service account 1, and a connector's
+> token as app user 1 on the app's own API, outside the read-only tools.
+>
+> - Use the app's provider (e.g. `users`) for its own clients and the `mcp` guard's provider
+>   (`mcp_service`) for the MCP ones. A connector registers itself without a provider, so set it on its
+>   row after it connects.
+> - Require a scope on the app's own API routes, and block the Passport routes the app does not use:
+>   `POST /oauth/token/refresh`, and on Passport 12 `/oauth/personal-access-tokens` and `/oauth/clients`.
+> - Keep `MCP_IP_ALLOWLIST` set as the second line of defence, and do not combine the `mcp` guard with
+>   another one on a route (`auth:mcp,web`).
 
 ## Security model (summary)
 

@@ -7,6 +7,7 @@ namespace Decocode\LaravelMcp\Http\Middleware;
 use Closure;
 use Decocode\LaravelMcp\Contracts\McpOperatorCheck;
 use Decocode\LaravelMcp\Models\McpServiceAccount;
+use Decocode\LaravelMcp\Security\RedirectAllowlist;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Gate;
@@ -43,8 +44,7 @@ class EnsureMcpOperator
         // this a crafted client with an attacker-controlled redirect_uri could receive
         // a code. (The consent screen — always shown, never auto-approved — is the
         // other half of the phishing defence.)
-        $redirect = (string) $request->query('redirect_uri', '');
-        if (! in_array($redirect, (array) config('mcp.oauth.redirect_allowlist', []), true)) {
+        if (! RedirectAllowlist::allows(RedirectAllowlist::requested($request))) {
             abort(Response::HTTP_FORBIDDEN, 'MCP: disallowed OAuth client redirect_uri.');
         }
 

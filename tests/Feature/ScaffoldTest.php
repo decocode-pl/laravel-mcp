@@ -70,14 +70,17 @@ it('registers the channel-B operator middleware alias', function () {
     expect(app('router')->getMiddleware())->toHaveKey('mcp.operator');
 });
 
-it('ships channel-B OAuth defaults that are inert until enabled', function () {
+it('ships OAuth defaults that expose nothing until channel B is enabled', function () {
     // Redirect allowlist is pre-pointed at the claude.ai callbacks.
     expect(config('mcp.oauth.redirect_allowlist'))
         ->toContain('https://claude.ai/api/mcp/auth_callback');
 
-    // The package manages Passport for channel B by default, but only kicks in
-    // once http.enabled is on (which it is not, by default).
+    // The package manages Passport by default. Two parts of that bootstrap apply even
+    // with channel B off, because Passport publishes its routes regardless: the device
+    // grant is turned off, and the authorization view is bound (the consent SCREEN and
+    // the token lifetimes stay behind http.enabled — see PassportRoutesTest).
     expect(config('mcp.oauth.manage_passport'))->toBeTrue();
+    expect(config('mcp.oauth.device_grant_enabled'))->toBeFalse();
     expect(config('mcp.http.enabled'))->toBeFalse();
 });
 

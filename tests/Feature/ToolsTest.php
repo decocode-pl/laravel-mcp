@@ -973,8 +973,8 @@ it('records a trail when a GUARD refuses, with every literal blanked', function 
     // 0.3.6. A guard refuses before anything reaches the database, so recordAttempt() has
     // not run — and until now that meant no row at all. The reader offered `--outcome=rejected`
     // over a view nobody ever wrote, so "did anyone probe a masked column" answered zero.
-    // That is the WORST case to miss: where `masking.filterable` is empty (all five
-    // deployments today), every probe on a masked column lands exactly here.
+    // That is the WORST case to miss: where `masking.filterable` is empty (the shipped
+    // default), every probe on a masked column lands exactly here.
     $before = DB::connection('mcp_ctl')->table('mcp_audit_log')->count();
 
     // Both spellings of "a value": quoted, and bare. The bare one is the case the first

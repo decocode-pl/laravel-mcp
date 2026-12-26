@@ -1,9 +1,9 @@
-{{-- MCP OAuth consent — ALWAYS shown (no auto-approve). Client registration is
-     public + dynamic, so this explicit, human confirmation is the guard against a
-     phished operator silently authorizing an attacker's claude.ai client. The
-     warning + the shown client/redirect let the operator spot a connection they did
-     not start themselves. Publish to override:
-     `php artisan vendor:publish --tag=mcp-oauth-views`. --}}
+{{-- MCP OAuth consent. The operator gate (EnsureMcpOperator) forces it on every request;
+     without the gate Passport may skip it. Client registration is public + dynamic, so
+     this explicit, human confirmation is the guard against a phished operator silently
+     authorizing an attacker's claude.ai client. The warning + the shown client/redirect
+     let the operator spot a connection they did not start themselves. Publish to
+     override: `php artisan vendor:publish --tag=mcp-oauth-views`. --}}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -32,7 +32,11 @@
             access (masked data) to {{ config('app.name') }} diagnostics, scope
             <code>{{ implode(', ', collect($scopes)->pluck('id')->all()) }}</code>.
         </p>
-        <p class="meta">Redirect after approval: <code>{{ $request->redirect_uri }}</code></p>
+        {{-- Defensive: league rejects a non-scalar redirect_uri before this renders, and the
+             view is only reached for an allowlisted one — but a 500 on the consent screen
+             is exactly the failure this release exists to remove. --}}
+        <p class="meta">Redirect after approval:
+            <code>{{ \Decocode\LaravelMcp\Security\RedirectAllowlist::requested($request) ?? '—' }}</code></p>
 
         <div class="warn">
             ⚠️ Approve <strong>only</strong> if <strong>you</strong> are starting this
@@ -44,7 +48,7 @@
         <div class="actions">
             <form method="post" action="{{ route('passport.authorizations.approve') }}">
                 @csrf
-                <input type="hidden" name="state" value="{{ $request->state }}">
+                <input type="hidden" name="state" value="{{ is_string($request->state) ? $request->state : '' }}">
                 <input type="hidden" name="client_id" value="{{ $client->getKey() }}">
                 <input type="hidden" name="auth_token" value="{{ $authToken }}">
                 <button type="submit" class="approve">Allow</button>
@@ -53,7 +57,7 @@
             <form method="post" action="{{ route('passport.authorizations.deny') }}">
                 @csrf
                 @method('delete')
-                <input type="hidden" name="state" value="{{ $request->state }}">
+                <input type="hidden" name="state" value="{{ is_string($request->state) ? $request->state : '' }}">
                 <input type="hidden" name="client_id" value="{{ $client->getKey() }}">
                 <input type="hidden" name="auth_token" value="{{ $authToken }}">
                 <button type="submit" class="deny">Deny</button>

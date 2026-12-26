@@ -3,6 +3,73 @@
 All notable changes to `decocode/laravel-mcp` are documented here.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.3.8] - 2026-12-26
+
+**Upgrade on every installation,** also with channel B off: besides the fixes for the 500s, this is a
+security release (see "an MCP account authenticates with a Bearer token only" below). Until you can
+upgrade, keep `mcp.ip-allowlist` on the MCP route and enabled; behind a proxy it only works with Laravel's
+trusted proxies configured, otherwise it sees the proxy's address.
+
+### Fixed — Passport's public routes no longer answer 500 for want of a view
+Passport registers its `/oauth/*` routes as soon as this package is installed, also when channel B is
+off, and Passport 13 ships no views for them. Two public routes failed on that.
+
+- **`/oauth/device`: the device authorization flow is turned off.** MCP never uses it, so its routes are
+  removed rather than given a stub view; they answer 404. Passport 12 has no such flow.
+- **`/oauth/authorize` always has a view bound.** An MCP connector gets the consent screen only with
+  channel B on and an allowlisted `redirect_uri`, and 403 otherwise. Any other client gets the app's
+  own `passport::authorize` view, or 403 when the app has none. A refusal also drops the request that
+  Passport keeps in the session, and an array-shaped OAuth parameter gets 400. Without the operator
+  gate, Passport still skips the screen for a client that was approved before and holds a valid token,
+  with channel B off too.
+
+### Security — an MCP account authenticates with a Bearer token only
+Passport's guard also accepts a cookie derived from the app's own session, which could resolve to an MCP
+account it was never issued for. `McpServiceAccount` now refuses it with 401. Bearer tokens, the only thing
+an MCP client sends, work as before. Releases up to 0.3.7 are affected, also with channel B off. There the
+IP allowlist is what limits such a request, and only where `mcp.ip-allowlist` is on the route and enabled.
+
+### Security — one reading of the redirect allowlist
+The operator gate and the consent view each read the allowlist on their own and disagreed about a
+missing or array-shaped `redirect_uri`. Both now go through `RedirectAllowlist`: an array-shaped one,
+which made the gate answer 500, is refused there with 403. The view also recognises a connector by the
+redirects it registered; a client whose redirects have an unknown shape is refused. The package never
+hands a connector to the app's `passport::authorize` view, which could be approved without the operator
+gate behind it. An app that calls `Passport::authorizationView()` itself replaces this check and has to
+make it on its own, and its refusal must also drop the stored request from the session (see the README).
+The gate stays stricter than the view: it demands the parameter itself.
+
+### Added
+- `mcp.oauth.device_grant_enabled` (`MCP_OAUTH_DEVICE_GRANT_ENABLED`, default off) brings the device
+  flow back for an app that drives it. Only `true` counts; `1`, `on` and `yes` leave it off. The app
+  must then bind both device views itself, or `/oauth/device` answers 500 again.
+
+### Upgrading
+- **Update with exactly `composer update decocode/laravel-mcp`.** Composer 2.9 and later refuse the
+  `laravel/mcp` 0.8 releases this package requires, because of published security advisories. This command
+  keeps the version in your lock file and goes through; with `-w` or `-W`, or as a plain `composer update`
+  of the whole app, resolution fails.
+- **Rebuild the route cache** (`php artisan route:clear`, then `route:cache` if you use it). Cached
+  routes keep the old device routes, and the 500, after the upgrade.
+- **`/oauth/authorize` still needs Passport keys and a `login` route** (or `redirectGuestsTo()`);
+  without them it answers 500. The README says how to check this after a deployment.
+- **An app that calls `Passport::authorizationView()` itself** must do so in a service provider's
+  `boot()`. A binding made in `register()` is now overwritten by the package even with channel B off.
+  That view must refuse MCP connectors itself and drop the stored request when it does; the README shows
+  both. To keep Passport entirely to yourself, set `mcp.oauth.manage_passport=false`.
+- **On Passport 12 a request stays in the session after the user answers it,** and the operator gate checks
+  only the GET, on Passport 13 too. The README says what that means for a denied client and for an
+  operator who loses the role.
+- **A published consent view stays as it was.** `mcp:install --with-oauth` copies it to
+  `resources/views/vendor/mcp`; publish it again (`vendor:publish --tag=mcp-oauth-views --force`) or
+  carry the change over to your copy.
+- **A published `config/mcp.php` replaces the package's whole `oauth` block.** Without the new key the
+  device flow is off, which is the safe side, but the env variable has no effect until you add the key.
+- **With the device flow off,** `passport:purge` no longer prunes `oauth_device_codes`,
+  `passport:client` no longer offers the device flow, and `route('passport.device')` throws.
+- Supersedes the 0.2.0 statement that everything in `mcp.oauth.*` is inert unless channel B is enabled:
+  the authorization view binding and the device flow switch apply regardless.
+
 ## [0.3.7] - 2026-12-01
 
 **Upgrade on every installation.** This release closes four guard bypasses present in every earlier
@@ -52,7 +119,7 @@ server with its comments.
 
 Every refusal in this release is a `QueryGuardException`, so it leaves an `outcome: rejected` row in
 `mcp_audit_log` with the statement stored as a skeleton (0.3.6); tests pin that for both tools.
-Verified against MySQL 8.4.13; MariaDB behaviour is taken from its documentation and lexer.
+Verified against MySQL 8.4.13 and MariaDB 10.6.28 / 11.4.14.
 
 ## [0.3.6] - 2026-07-31
 

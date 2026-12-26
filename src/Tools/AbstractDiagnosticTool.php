@@ -141,7 +141,7 @@ abstract class AbstractDiagnosticTool extends Tool
                 // went after this masked column" — has one answer covering both the calls
                 // that ran and the calls that were stopped. Without it `--masked-only`
                 // reported zero probes on every deployment where the column is not
-                // filterable, which is all five of them.
+                // filterable, which is the shipped default.
                 $rules = $e->maskedRules();
                 $blocked = $e->blockedPattern();
 

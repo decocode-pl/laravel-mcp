@@ -126,6 +126,27 @@ it('rejects a redirect_uri outside the allowlist', function () {
     $this->get(authorizeUrl('https://evil.example/callback'))->assertForbidden();
 });
 
+it('rejects an authorize request with no redirect_uri at all', function () {
+    // The gate is deliberately STRICTER than the authorization view: the view asks what
+    // the client registered (so an MCP connector never falls through to the app's own
+    // screen), while the gate demands the parameter itself, exact and allowlisted. It
+    // guards the flow that actually mints a token, so ambiguity here is refused.
+    config()->set('mcp.oauth.operator_check', OperatorGateAllow::class);
+    McpServiceAccount::create(['name' => 'diag']);
+
+    $this->get('/oauth/authorize')->assertForbidden();
+});
+
+it('rejects an array-shaped redirect_uri', function () {
+    // The gate used to cast the parameter to a string. On an array that raises a warning,
+    // which Laravel turns into an exception, so this request answered 500. The reader now
+    // refuses the shape on purpose.
+    config()->set('mcp.oauth.operator_check', OperatorGateAllow::class);
+    McpServiceAccount::create(['name' => 'diag']);
+
+    $this->get('/oauth/authorize?redirect_uri[]='.urlencode(OPERATOR_GATE_REDIRECT))->assertForbidden();
+});
+
 it('500s when the service account is not provisioned', function () {
     config()->set('mcp.oauth.operator_check', OperatorGateAllow::class);
 

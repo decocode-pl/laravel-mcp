@@ -317,7 +317,12 @@ return [
     |     over the gate when set; use it for logic a Gate can't express, or to
     |     pick the service account dynamically.
     |
-    | Everything here is inert until channel B is enabled (`http.enabled`).
+    | Most of this block is inert until channel B is enabled (`http.enabled`).
+    | Two exceptions, because Passport publishes its own routes as soon as this
+    | package is installed: `device_grant_enabled` (below) and the binding of the
+    | authorization view — without them `/oauth/device` and `/oauth/authorize`
+    | answer 500 on a channel-A-only deployment. The consent SCREEN and the token
+    | lifetimes stay behind `http.enabled`.
     */
     'oauth' => [
         // Service account whose id becomes the issued token's `sub` (resource
@@ -326,7 +331,8 @@ return [
 
         // Only these redirect_uri values may receive an authorization code —
         // client registration is public, so this pins the delivery channel to
-        // claude.ai. (The always-on consent screen pins the recipient.)
+        // claude.ai. (The consent screen, which the operator gate forces on every
+        // request, pins the recipient.)
         'redirect_allowlist' => array_values(array_filter(array_map('trim', explode(',', (string) env(
             'MCP_OAUTH_REDIRECT_ALLOWLIST',
             'https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback'
@@ -342,10 +348,19 @@ return [
         // owner. Register it in config/auth.php (see `mcp:install --with-oauth`).
         'web_guard' => env('MCP_OAUTH_WEB_GUARD', 'mcp_web'),
 
-        // Let the package configure Passport for channel B (consent view + short
-        // token lifetimes + never auto-approve). Turn OFF if your app already
-        // manages Passport itself and you want full control.
+        // Let the package configure Passport (authorization view binding + device
+        // grant off always; consent view + short token lifetimes once channel B is on).
+        // Forcing the consent screen is the operator gate's job. Turn OFF if your app
+        // already manages Passport itself and you want full control.
         'manage_passport' => (bool) env('MCP_OAUTH_MANAGE_PASSPORT', true),
+
+        // Passport's device authorization flow. Off by default: this package never
+        // uses it and Passport 13 publishes it with no view bound, so /oauth/device
+        // 500s. Turn ON only if the app itself drives that flow AND binds its device
+        // views (see README). Only `true` turns it on: a `(bool)` cast would read
+        // `off`, `no` or a typo as ON, because env() hands those over as strings.
+        'device_grant_enabled' => env('MCP_OAUTH_DEVICE_GRANT_ENABLED', false) === true,
+
         'token_ttl_days' => (int) env('MCP_OAUTH_TOKEN_TTL_DAYS', 1),
         'refresh_ttl_days' => (int) env('MCP_OAUTH_REFRESH_TTL_DAYS', 30),
         'personal_ttl_days' => (int) env('MCP_OAUTH_PERSONAL_TTL_DAYS', 90),

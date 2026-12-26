@@ -50,6 +50,13 @@ class TokenRevokeCommand extends Command
             ? "Revoked {$revoked} token(s) for account #{$account->getKey()} ({$account->name})."
             : "No matching tokens for account #{$account->getKey()}.");
 
+        // An operator cutting off access reads this output, not the README.
+        $this->components->warn(
+            'This does not cut off a claude.ai connector: its refresh token stays valid. '
+            ."To do that, run mcp:account:revoke {$account->getKey()} --disable. It cuts off every "
+            .'client of this account, Claude Code included, and no command turns the account back on.'
+        );
+
         return self::SUCCESS;
     }
 }
