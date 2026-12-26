@@ -15,10 +15,12 @@ use Decocode\LaravelMcp\Console\GrantsDiffCommand;
 use Decocode\LaravelMcp\Console\GrantsPrintCommand;
 use Decocode\LaravelMcp\Console\InstallCommand;
 use Decocode\LaravelMcp\Console\MaskingAuditCommand;
+use Decocode\LaravelMcp\Console\PublicPruneCommand;
 use Decocode\LaravelMcp\Console\TokenIssueCommand;
 use Decocode\LaravelMcp\Console\TokenRevokeCommand;
 use Decocode\LaravelMcp\Http\Middleware\EnsureIpAllowed;
 use Decocode\LaravelMcp\Http\Middleware\EnsureMcpOperator;
+use Decocode\LaravelMcp\PublicServer\PublicCall;
 use Decocode\LaravelMcp\Security\ColumnMasker;
 use Decocode\LaravelMcp\Security\RedirectAllowlist;
 use Decocode\LaravelMcp\Security\TableBlocklist;
@@ -45,6 +47,9 @@ class McpServiceProvider extends ServiceProvider
         // Security layers are config-derived; bind so tools can type-hint them.
         $this->app->bind(ColumnMasker::class, fn (): ColumnMasker => ColumnMasker::fromConfig());
         $this->app->bind(TableBlocklist::class, fn (): TableBlocklist => TableBlocklist::fromConfig());
+
+        // The public call in progress, for tools that type-hint it.
+        $this->app->bind(PublicCall::class, fn (): PublicCall => PublicCall::current());
 
         // MUST run in register(): every provider registers before any boots, and
         // Passport defines its routes in its own boot().
@@ -75,6 +80,11 @@ class McpServiceProvider extends ServiceProvider
                 __DIR__.'/../database/migrations' => database_path('migrations'),
             ], 'mcp-migrations');
 
+            // Publish-only, never loaded: a project without a public server must not get its table.
+            $this->publishes([
+                __DIR__.'/../database/public-migrations' => database_path('migrations'),
+            ], 'mcp-public-migrations');
+
             $this->publishes([
                 __DIR__.'/../resources/views' => resource_path('views/vendor/mcp'),
             ], 'mcp-oauth-views');
@@ -91,6 +101,7 @@ class McpServiceProvider extends ServiceProvider
                 AccountRevokeCommand::class,
                 TokenIssueCommand::class,
                 TokenRevokeCommand::class,
+                PublicPruneCommand::class,
             ]);
         }
     }

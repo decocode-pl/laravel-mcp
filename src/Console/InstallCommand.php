@@ -48,7 +48,10 @@ class InstallCommand extends Command
         $this->newLine();
 
         $this->line('  3) Provision the MySQL users and grants:  <fg=cyan>php artisan mcp:grants:print</>');
-        $this->line('  4) Install Passport (keys + personal access client for Bearer tokens):  <fg=cyan>php artisan passport:install</>');
+        $this->line('  4) Create Passport\'s keys and a personal access client of the mcp_service provider, for Bearer tokens');
+        $this->line('     (Passport\'s tables must exist first; on Passport 12 the client needs more, see the README):');
+        $this->line('       <fg=cyan>'.TokenIssueCommand::CREATE_KEYS.'</>');
+        $this->line('       <fg=cyan>'.TokenIssueCommand::CREATE_CLIENT.'</>');
         $this->newLine();
 
         if ($withOauth) {

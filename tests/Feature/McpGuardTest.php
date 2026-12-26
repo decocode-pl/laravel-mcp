@@ -57,7 +57,10 @@ it('accepts a bearer token issued for the account', function () {
 
 it('says that revoking tokens does not cut off a connector', function () {
     $this->artisan('mcp:token:revoke', ['account' => 'diag', '--all' => true])
-        ->expectsOutputToContain("mcp:account:revoke {$this->account->getKey()} --disable")
+        ->expectsOutputToContain(
+            'Only if the app has the operator gate and passport.guard is mcp_web, '
+            ."you can run mcp:account:revoke {$this->account->getKey()} --disable instead",
+        )
         ->assertSuccessful();
 });
 

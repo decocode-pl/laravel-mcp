@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 use Decocode\LaravelMcp\Models\McpServiceAccount;
+use Illuminate\Foundation\Console\ClosureCommand;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 
 beforeEach(function () {
@@ -34,6 +36,30 @@ it('token:issue refuses a disabled account before touching Passport', function (
     $this->artisan('mcp:token:issue', ['account' => 'ci-bot'])
         ->expectsOutputToContain('disabled')
         ->assertFailed();
+});
+
+it('token:issue names the commands that make a token possible', function () {
+    McpServiceAccount::create(['name' => 'ci-bot']);
+
+    // Passport has no keys and no client in this suite, so issuing fails.
+    $this->artisan('mcp:token:issue', ['account' => 'ci-bot'])
+        ->expectsOutputToContain('php artisan passport:keys')
+        ->expectsOutputToContain('php artisan passport:client --personal --provider=mcp_service')
+        ->doesntExpectOutputToContain('passport:install')
+        ->assertFailed();
+});
+
+it('mcp:install names the same commands', function () {
+    // The real one would leave files in the skeleton all tests share.
+    Artisan::registerCommand(new ClosureCommand('vendor:publish {--tag=*}', fn (): int => 0));
+
+    $this->artisan('mcp:install')
+        ->expectsOutputToContain('php artisan passport:keys')
+        ->expectsOutputToContain('php artisan passport:client --personal --provider=mcp_service')
+        ->doesntExpectOutputToContain('passport:install')
+        ->assertSuccessful();
+
+    expect(config_path('mcp.php'))->not->toBeFile();
 });
 
 it('token:revoke fails for an unknown account', function () {

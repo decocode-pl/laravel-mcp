@@ -52,9 +52,10 @@ class TokenRevokeCommand extends Command
 
         // An operator cutting off access reads this output, not the README.
         $this->components->warn(
-            'This does not cut off a claude.ai connector: its refresh token stays valid. '
-            ."To do that, run mcp:account:revoke {$account->getKey()} --disable. It cuts off every "
-            .'client of this account, Claude Code included, and no command turns the account back on.'
+            'This does not cut off a claude.ai connector: its refresh token stays valid. For that, set revoked on '
+            .'its row in oauth_clients and on its tokens, see the README. Only if the app has the operator gate and '
+            ."passport.guard is mcp_web, you can run mcp:account:revoke {$account->getKey()} --disable instead. It cuts "
+            .'off every client of this account, Claude Code included, and no command turns the account back on.'
         );
 
         return self::SUCCESS;

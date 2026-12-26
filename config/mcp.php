@@ -375,4 +375,52 @@ return [
         'connection' => 'mcp_ctl',
         'table' => 'mcp_audit_log',
     ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Public MCP server (no login)
+    |--------------------------------------------------------------------------
+    | Settings of servers a project builds on PublicServer\PublicMcpServer and
+    | registers with PublicMcp::web(). Unrelated to the diagnostics above: no
+    | Passport, no mcp_* connection, no mcp_audit_log. Nothing here does anything
+    | until the project registers such a route.
+    */
+    'public' => [
+        // Only `true` switches it on; anything else, `1`, `on` and a typo included, is a 404.
+        // Read on every request, so it does not depend on the route cache; a cached configuration
+        // has to be cached again.
+        'enabled' => env('MCP_PUBLIC_ENABLED', false) === true,
+
+        // Requests per minute. A value that is not a whole number above 0 counts as the default
+        // and is reported: a typo must neither lift a limit nor close the server.
+        'limits' => [
+            // One caller: an IPv4 address or an IPv6 /64.
+            'per_address' => env('MCP_PUBLIC_LIMIT_PER_ADDRESS', 60),
+            // One named group of `ranges`, all its addresses together.
+            'per_range' => env('MCP_PUBLIC_LIMIT_PER_RANGE', 1200),
+            // One server, all callers together. Refusals of the two above do not count here.
+            'total' => env('MCP_PUBLIC_LIMIT_TOTAL', 3000),
+
+            // Addresses many people share (an assistant vendor's egress): counted per group instead
+            // of per address. The first matching group counts.
+            'ranges' => [
+                // 'vendor' => ['192.0.2.0/24', '2001:db8::/32'],
+            ],
+        ],
+
+        // Class implementing PublicServer\Contracts\RecognisesAssistant, or null.
+        'assistant' => null,
+
+        // One row per tool call, `initialize` and refusal. Publish the migration with
+        // `vendor:publish --tag=mcp-public-migrations`; schedule `mcp:public:prune` yourself.
+        'journal' => [
+            // null = the project's default connection.
+            'connection' => env('MCP_PUBLIC_JOURNAL_CONNECTION'),
+            'table' => 'mcp_public_calls',
+            // Refusals written per server and minute; the rest of a flood leaves no row.
+            'refusals_per_minute' => 300,
+            // Default of `mcp:public:prune`.
+            'keep_days' => 90,
+        ],
+    ],
 ];

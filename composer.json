@@ -1,6 +1,6 @@
 {
     "name": "decocode/laravel-mcp",
-    "description": "Read-only MCP server for Laravel apps — safe production data diagnostics for Claude (claude.ai + Claude Code).",
+    "description": "MCP servers for Laravel: read-only production diagnostics for Claude with data masking and an audit trail, plus public no-login servers for your own tools.",
     "keywords": ["laravel", "mcp", "model-context-protocol", "diagnostics", "read-only"],
     "license": "MIT",
     "type": "library",
@@ -12,7 +12,7 @@
     ],
     "require": {
         "php": "^8.2",
-        "laravel/mcp": "^0.8",
+        "laravel/mcp": "^1.1.2",
         "laravel/passport": "^12.0|^13.0",
         "illuminate/console": "^11.45|^12.0|^13.0",
         "illuminate/contracts": "^11.45|^12.0|^13.0",

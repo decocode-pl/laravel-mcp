@@ -3,6 +3,75 @@
 All notable changes to `decocode/laravel-mcp` are documented here.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.4.0] - 2026-12-27
+
+The diagnostics behave as before; what changes for them is the library underneath. The new module for public servers
+does nothing until you register one.
+
+### Changed — `laravel/mcp` 1.x, and with it the current MCP protocol
+The package now requires `laravel/mcp ^1.1.2` and speaks protocol 2026-07-28 (`server/discover`) next to 2025-03-26,
+2025-06-18 and 2025-11-25 (`initialize`). Which release you get depends on Laravel: 1.4 or later on Laravel 12.41.1+
+with Symfony 7.4 (see "Upgrading from 0.3"), 1.1.2 on Laravel 11.45.3+. Laravel 13 is allowed but not tested.
+**Laravel 12.0–12.40 cannot install 0.4**; upgrade the framework first.
+
+A new installation on Laravel 12 no longer needs a Composer exception. On Laravel 11 one advisory has to be accepted, and
+the app needs a lock file: without one, Composer refuses every release of Laravel 11 itself.
+
+### Added — a module for public MCP servers without a login
+`PublicMcp::web()` and the base class `PublicMcpServer` turn your own tools into a public server with a switch, three
+limits, a journal without IP addresses, arguments or raw `User-Agent`s, and errors that say nothing about your system;
+`SignedPayload` signs short texts for links. See "Public MCP server" in the README.
+
+- Off by default, and nothing is added to an existing app: the migration of the journal is published only with
+  `--tag=mcp-public-migrations`, and no route is registered for you.
+- The diagnostics cannot be made public with it: a server or a tool of theirs is refused as a configuration error.
+- New: the `mcp.public` block of the configuration and the command `mcp:public:prune`.
+
+### Security — check the `provider` of your OAuth clients yourself
+**If any user of your app can get a Passport token, every client in `oauth_clients` needs a `provider`,** also when you
+use no Bearer tokens for MCP. Passport accepts a client without one on every guard, so the token of an ordinary app user
+opens the diagnostics as the MCP account of the same id. On Passport 12 every signed-in user can get such a token through
+its JSON API and create further clients without a `provider`, so block those routes; `passport:client --personal` ignores
+`--provider` there. No upgrade fills the column in, neither this one nor the move to Passport 13. The README, "Sessions,
+approvals and tokens", says what to set, block and revoke.
+
+### Fixed
+- `mcp:install` and `mcp:token:issue` no longer suggest `passport:install`, which without questions creates a client
+  of another provider or of none. They print `passport:keys` and `passport:client --personal --provider=mcp_service`.
+- The README and `mcp:token:revoke` no longer say that disabling the account cuts off every claude.ai connector. Unless
+  the app has the operator gate and `passport.guard` is `mcp_web`, the tokens belong to a user of your app, and the
+  client and its tokens have to be revoked.
+
+### Upgrading from 0.3
+- **First check the `provider` of your OAuth clients** (see "Security" above).
+- **Raise the requirement to `"decocode/laravel-mcp": "^0.4"`** (`^0.3` does not cover it) and update with
+  `composer update decocode/laravel-mcp laravel/mcp`. **On Laravel 11** first accept advisory GHSA-xm6v-m5jf-fqcc in
+  `composer.json` and leave out both `-W`, which makes Composer refuse, and `-w`, which can take Passport from 12 to 13;
+  the README has the exact entry and the reasons.
+- **On Laravel 12.41.1+ check that `composer show laravel/mcp` reports 1.4 or later.** A lock file that holds `symfony/mime`
+  or `symfony/yaml` below 7.4 gets 1.2.1, which this package is not tested with, and Composer does not say so. Then run
+  `composer update laravel/mcp symfony/mime symfony/yaml`. Do not add `-w` to the update command instead: in an app that
+  does not require `laravel/passport` itself, that can take Passport from 12 to 13.
+- **There is no new migration** and no configuration to change. Rebuild the route cache if you use it
+  (`php artisan route:clear`, then `route:cache`): cached routes keep the middleware of the old library.
+- **Only if you build a public server** and need to change more of `mcp.public` than `.env` covers: copy the whole `public`
+  block from the package's `config/mcp.php` into your published file. `vendor:publish` skips a file that exists, and with
+  `--force` it overwrites your masking rules.
+- **Protocol errors now have HTTP error codes:** 404 for an unknown method, 500 for an internal error, 400 for the rest.
+  They were 200 before. Check monitoring that counts 4xx and 5xx on the MCP route. An error of a tool is still a 200.
+- **Requests of the 2026-07-28 protocol must carry the headers** `MCP-Protocol-Version`, `Mcp-Method` and, for a tool call,
+  `Mcp-Name`, matching the body. Clients do that by themselves; a proxy or firewall that drops unknown headers breaks it.
+- **Laravel 11: anyone can put a 500 into your error log** with a malformed MCP header on the diagnostics route.
+  `laravel/mcp` 1.1.2 checks those headers before the login, the IP allowlist and the throttle, and trips over bytes that are
+  not text. With `APP_DEBUG` off it gives nothing away, and 1.4 answers 400; if the noise bothers you, drop such headers
+  on the web server.
+- **`Laravel\Mcp\Request::sessionId()` is gone,** as protocol sessions are. The package never used it; your own tools might.
+- **On Laravel 12.41.1+ a foreign `Origin` header is refused with 403.** Browsers send it. We have not checked claude.ai
+  connectors or every other MCP client, so test yours right after the upgrade. If one gets a 403, add a top-level key to
+  your `config/mcp.php`, with the scheme in each address:
+  `'allowed_origins' => ['https://client.example.com']`. If you cache the configuration, cache it again.
+  `app.url` and local addresses are always allowed.
+
 ## [0.3.8] - 2026-12-26
 
 **Upgrade on every installation,** also with channel B off: besides the fixes for the 500s, this is a
