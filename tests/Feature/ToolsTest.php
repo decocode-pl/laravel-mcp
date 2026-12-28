@@ -1611,3 +1611,242 @@ it('count_rows still counts with an ordinary comment in the WHERE fragment', fun
     expect($response->isError())->toBeFalse();
     expect((string) $response->content())->toContain('"count":1');
 });
+
+// ---- table rules apply however the table is spelled (0.4.1) --------------------------
+
+/** `customers` is reachable as `main.customers` too: `main` is the schema name SQLite gives it. */
+dataset('spellings of customers', [
+    'customers',
+    'main.customers',
+    'main . customers',
+    '`main`.`customers`',
+    '`main`.customers',
+    'main.`customers`',
+    'main/**/.customers',
+    "main\n.\tcustomers",
+]);
+
+/** `name` is masked by a rule for the table alone, so it stays hidden only while the table is known. */
+function maskCustomerNames(): void
+{
+    config()->set('mcp.masking.table_patterns', ['customers' => ['name']]);
+    test()->actingAs(readAccount(), 'mcp');
+}
+
+function readQuery(string $sql)
+{
+    return callTool(app(ReadQueryTool::class), ['sql' => $sql]);
+}
+
+it('read_query masks by a table rule however the table is spelled', function (string $table) {
+    maskCustomerNames();
+
+    foreach (["SELECT name FROM {$table}", "SELECT * FROM {$table} c", "SELECT `name` FROM {$table} AS `where`"] as $sql) {
+        $response = readQuery($sql);
+
+        expect($response->isError())->toBeFalse();
+        expect(json_decode((string) $response->content(), true)['rows'][0]['name'])->toBe('[masked]');
+    }
+})->with('spellings of customers');
+
+it('read_query refuses to filter or sort by a column masked by a table rule', function (string $table) {
+    maskCustomerNames();
+
+    foreach (['name', '`name`', 'c.name', 'c.`name`', '`c`.`name`'] as $column) {
+        $clauses = [
+            "WHERE {$column} LIKE 'J%'", "WHERE({$column}='Jan')", "ORDER BY {$column}", "ORDER BY id, {$column} DESC",
+            "GROUP BY {$column}", "GROUP BY id HAVING {$column} > 'J'",
+        ];
+
+        foreach ($clauses as $clause) {
+            $response = readQuery("SELECT id FROM {$table} c {$clause}");
+
+            expect($response->isError())->toBeTrue();
+            expect((string) $response->content())->toContain('masked column [name]');
+        }
+
+        expect(readQuery("SELECT DISTINCT {$column} FROM {$table} c")->isError())->toBeTrue();
+        expect(readQuery("EXPLAIN SELECT id FROM {$table} c WHERE {$column} LIKE 'J%'")->isError())->toBeTrue();
+    }
+
+    expect((string) readQuery("SELECT DISTINCT name FROM {$table}")->content())->toContain('masked column [name]');
+})->with('spellings of customers');
+
+it('read_query applies table_allowlist and filterable however the table is spelled', function (string $table) {
+    config()->set('mcp.masking.table_allowlist', ['customers' => ['email']]);
+    config()->set('mcp.masking.filterable', ['customers' => ['password']]);
+    test()->actingAs(readAccount(), 'mcp');
+
+    $response = readQuery("SELECT id, email, password FROM {$table} WHERE password = 'secret'");
+
+    expect($response->isError())->toBeFalse();
+    expect(json_decode((string) $response->content(), true)['rows'][0])
+        ->toBe(['id' => 1, 'email' => 'jan@decocode.pl', 'password' => '[masked]']);
+
+    expect(readQuery("SELECT id FROM {$table} WHERE password LIKE 's%'")->isError())->toBeTrue();
+})->with('spellings of customers');
+
+it('read_query refuses a second table hidden behind a name or an index hint, and leaves a trail', function (string $from) {
+    maskCustomerNames();
+    Schema::connection('mcp_ro')->create('orders', fn ($t) => $t->integer('id'));
+    DB::connection('mcp_ro')->table('orders')->insert(['id' => 1]);
+    $rejected = fn () => DB::connection('mcp_ctl')->table('mcp_audit_log')->where('parameters', 'like', '%rejected%');
+    $before = $rejected()->count();
+
+    $response = readQuery("SELECT * FROM {$from}");
+
+    expect($response->isError())->toBeTrue();
+    // The refusal says how to write the query instead.
+    expect((string) $response->content())->toContain('FROM [schema.]table [alias]');
+
+    expect($rejected()->count())->toBe($before + 1);
+
+    $trail = (string) $rejected()->latest('id')->first()->parameters;
+    expect($trail)->not->toContain('customers')->not->toContain('orders')->not->toContain('where$a');
+})->with([
+    'orders AS `where` JOIN customers',
+    'orders `limit`, customers',
+    'orders where$a JOIN customers',
+    'orders USE INDEX FOR JOIN (PRIMARY) JOIN customers',
+]);
+
+it('read_query masks next to a column named from and refuses a hidden position', function () {
+    Schema::connection('mcp_ro')->table('customers', function ($table): void {
+        $table->string('from')->default('x');
+        $table->integer('limit')->default(1);
+    });
+    maskCustomerNames();
+
+    $response = readQuery('SELECT name, `from` FROM customers');
+
+    expect($response->isError())->toBeFalse();
+    expect(json_decode((string) $response->content(), true)['rows'][0])->toBe(['name' => '[masked]', 'from' => 'x']);
+
+    foreach (['id, `limit`, 2', 'id, limit$a, 2', '(2)', '+2'] as $sort) {
+        $response = readQuery("SELECT id, name FROM customers ORDER BY {$sort}");
+
+        expect($response->isError())->toBeTrue();
+        expect((string) $response->content())->toContain('column position');
+    }
+});
+
+it('refuses a name outside ASCII in both tools', function () {
+    test()->actingAs(readAccount(), 'mcp');
+
+    $responses = [
+        readQuery('SELECT name FROM klienciż'),
+        callTool(app(CountRowsTool::class), ['table' => 'customers', 'where' => "imię = 'x'"]),
+    ];
+
+    foreach ($responses as $response) {
+        expect($response->isError())->toBeTrue();
+        expect((string) $response->content())->toContain('ASCII letters, digits, `_` and `$`');
+    }
+
+    $response = callTool(app(CountRowsTool::class), ['table' => 'customers', 'where' => "name = 'Łódź'"]);
+    expect($response->isError())->toBeFalse();
+});
+
+it('count_rows refuses a masked column and a blocked table however they are quoted', function () {
+    maskCustomerNames();
+    config()->set('mcp.read.blocked_tables', ['sessions', '9sessions', 'pay$log']);
+
+    foreach (['name', '`name`', 'customers.name', '`customers`.`name`', 'customers . `name`'] as $column) {
+        $response = callTool(app(CountRowsTool::class), ['table' => 'customers', 'where' => "{$column} LIKE 'J%'"]);
+
+        expect($response->isError())->toBeTrue();
+        expect((string) $response->content())->toContain('masked column [name]');
+    }
+
+    foreach (['`sessions`.id = 1', '9sessions.id = 1', '`pay$log`.id = 1'] as $where) {
+        $response = callTool(app(CountRowsTool::class), ['table' => 'customers', 'where' => $where]);
+
+        expect($response->isError())->toBeTrue();
+        expect((string) $response->content())->toContain('blocked table');
+    }
+});
+
+it('refuses the built-in alias of a key column in both tools', function (string $name) {
+    test()->actingAs(readAccount(), 'mcp');
+
+    $responses = [
+        readQuery("SELECT {$name} FROM customers"),
+        readQuery("SELECT id FROM customers WHERE {$name} > 5"),
+        readQuery("SELECT id FROM customers ORDER BY {$name}"),
+        readQuery("EXPLAIN SELECT id FROM customers WHERE {$name} = 5"),
+        callTool(app(CountRowsTool::class), ['table' => 'customers', 'where' => "{$name} LIKE '5%'"]),
+    ];
+
+    foreach ($responses as $response) {
+        expect($response->isError())->toBeTrue();
+        expect((string) $response->content())->toContain('_rowid');
+    }
+
+    expect(readQuery("SELECT id FROM customers WHERE name = '_rowid'")->isError())->toBeFalse();
+})->with(['_rowid', '_ROWID', '`_rowid`', 'customers._rowid', 'customers . `_RowId`']);
+
+it('refuses a blocked name behind a literal with a backslash and a line break in both tools', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    $where = "name = '\\\n' OR sys.ps_thread_trx_info(1) LIKE '%x%'";
+
+    foreach ([
+        readQuery("SELECT id FROM customers WHERE {$where}"),
+        callTool(app(CountRowsTool::class), ['table' => 'customers', 'where' => $where]),
+    ] as $response) {
+        expect($response->isError())->toBeTrue();
+        expect((string) $response->content())->toContain('blocked table [sys]');
+    }
+});
+
+it('refuses BETWEEN next to a filterable column in both tools, and only there', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    config()->set('mcp.masking.table_patterns', ['customers' => ['name']]);
+    config()->set('mcp.masking.filterable', ['customers' => ['name']]);
+
+    $ask = fn (string $where): array => [
+        readQuery("SELECT id FROM customers WHERE {$where}"),
+        callTool(app(CountRowsTool::class), ['table' => 'customers', 'where' => $where]),
+    ];
+
+    foreach (["'m' BETWEEN 'a' AND name = '1'", "'m' NOT BETWEEN 'a' AND name = '1'"] as $where) {
+        foreach ($ask($where) as $response) {
+            expect($response->isError())->toBeTrue();
+            expect((string) $response->content())->toContain('may not contain BETWEEN');
+        }
+    }
+
+    foreach (['id BETWEEN 1 AND 5', "name = 'between'", "name = 'x' AND id >= 1 AND id <= 5"] as $where) {
+        foreach ($ask($where) as $response) {
+            expect($response->isError())->toBeFalse();
+        }
+    }
+});
+
+it('refuses the plan of a condition on a filterable column, and only that', function () {
+    test()->actingAs(readAccount(), 'mcp');
+    config()->set('mcp.masking.table_patterns', ['customers' => ['name']]);
+    config()->set('mcp.masking.filterable', ['customers' => ['name']]);
+
+    foreach (['EXPLAIN', 'explain', 'DESCRIBE', 'DESC', " \n EXPLAIN\n", '/* x */ EXPLAIN'] as $plan) {
+        foreach (["name = 'x'", "name IN ('a', 'z')", 'name IS NULL', "id = 1 AND `name` = 'x'"] as $where) {
+            $response = readQuery("{$plan} SELECT id FROM customers WHERE {$where}");
+
+            expect($response->isError())->toBeTrue();
+            expect((string) $response->content())->toContain('EXPLAIN / DESCRIBE is not allowed for a condition on the masked column [name]');
+        }
+    }
+
+    // The trail names the rule from the config and why, never the value that was asked about.
+    // Compared in lower case, because the guard reads a lower-cased copy of the statement.
+    $before = DB::connection('mcp_ctl')->table('mcp_audit_log')->count();
+    readQuery("EXPLAIN SELECT id FROM customers WHERE id = 1 AND name IN ('Kowalska', 'Zieba')");
+    [$params, $raw] = refusalTrail($before);
+
+    expect($params['masked_predicate'])->toBe(['customers.name'])
+        ->and($params['refusal'])->toStartWith('plan_of_predicate:')->toContain('customers.name')
+        ->and(strtolower($raw))->not->toContain('kowalska')->not->toContain('zieba');
+
+    foreach (["SELECT id FROM customers WHERE name = 'x'", " select id FROM customers WHERE name IN ('a')", 'EXPLAIN SELECT id FROM customers WHERE id = 1'] as $sql) {
+        expect((string) readQuery($sql)->content())->not->toContain('Query rejected');
+    }
+});

@@ -68,7 +68,7 @@ class CountRowsTool extends AbstractDiagnosticTool
                 ->description('Optional SQL boolean condition, without the WHERE keyword. A masked column '
                     ."may appear only if the project marks it filterable, and then only as `col = 'value'`, "
                     ."`col IN ('a','b')` or `col IS [NOT] NULL` — the value must be QUOTED, the term must "
-                    .'stand on its own (joined only by AND/OR/NOT), and at most '
+                    .'stand on its own (joined only by AND/OR/NOT), the condition may not contain BETWEEN (write >= and <=), and at most '
                     .MaskedPredicateGuard::MAX_VALUES.' values may be tested per call. '
                     .'schema_describe reports which columns qualify.'),
         ];
@@ -166,8 +166,7 @@ class CountRowsTool extends AbstractDiagnosticTool
         $this->guard->validate($sql);
 
         // What the blocklist reads and what runs must be one string: comments blanked, as
-        // read_query does. TableBlocklist keeps its own literal regex, and an apostrophe in a
-        // comment would otherwise hide a table name from it while the server ignores it.
+        // read_query does.
         $sql = SqlQuoteScanner::stripComments($sql);
 
         if (($blocked = $this->blocklist->firstBlockedReference($sql)) !== null) {

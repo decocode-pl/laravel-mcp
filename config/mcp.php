@@ -57,7 +57,8 @@ return [
     |--------------------------------------------------------------------------
     | Whole tables never readable via MCP (queries + schema introspection).
     | Package ships safe defaults; extend per project via MCP_READ_BLOCKED_TABLES
-    | or in the published config. Wildcards (prefix*) supported.
+    | or in the published config. Wildcards (prefix*) supported. The system
+    | tables that hold values or statements are blocked in code, whatever this list says.
     */
     'read' => [
         'blocked_tables' => array_values(array_unique(array_merge([

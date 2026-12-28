@@ -51,7 +51,7 @@ final class SqlQuoteScanner
      * space or an operator, and every character excluded here is one that could otherwise
      * be read as structure by a scanner further down. Deny on doubt.
      */
-    private const IDENTIFIER_BODY = '/^[a-zA-Z0-9_$]+$/';
+    private const IDENTIFIER_BODY = '/^[a-zA-Z0-9_$]+$/D';
 
     /**
      * Bytes refused anywhere in the statement: C0 controls except tab/newline/CR, plus DEL.
@@ -110,6 +110,30 @@ final class SqlQuoteScanner
         .'|(?>0x[0-9a-f]+|0b[01]+|\d+(?:\.\d*)?(?:e[+-]?\d+)?|\.\d+(?:e[+-]?\d+)?)\.\d'
         .')|\.\.\d/';
 
+    /**
+     * What a covered name reads as in syntax(). A control byte, so a caller cannot write one
+     * (REFUSED_BYTES), and not a word character, so `\b` still finds the keyword that touches it.
+     */
+    public const COVER = "\x01";
+
+    /**
+     * The bare words the server reads as a NAME whatever they spell, measured on MySQL 8.0 / 8.4
+     * and MariaDB 10.6 / 11.4: a word that touches a dot on either side (`t.from`, and `limit.id`
+     * for an alias `` `limit` ``; with a space on that side, or before a back-tick, it is the
+     * keyword), a word directly after `@`, and a word with `$` anywhere in it (`where$a`,
+     * `x$from`), inside which `\b` would see a boundary.
+     */
+    private const NAME_WORDS = '/(?<=[.@])[a-z0-9_$]+'
+        .'|(?<![a-z0-9_$])(?:[a-z0-9_]*\$[a-z0-9_$]*|[a-z_][a-z0-9_]*(?=\.[a-z0-9_$]))/i';
+
+    /**
+     * The last statement that passed assertUnambiguous(), and its spans. A tool call reads the same
+     * text about thirty times. Only a verified statement is kept, so a refusal is always repeated.
+     *
+     * @var array{string, list<array{int, int, string}>}
+     */
+    private static array $verified = ['', []];
+
     public const LITERAL = 'literal';
 
     public const IDENTIFIER = 'identifier';
@@ -137,36 +161,65 @@ final class SqlQuoteScanner
     }
 
     /**
+     * The statement as SYNTAX: the same bytes as mask() at the same offsets, with every name that
+     * a keyword scan could take for a keyword covered — back-quoted names (their quotes stay, as
+     * a visible delimiter) and NAME_WORDS.
+     *
+     * mask() gives up the quotes to show the name, and with them the one fact that tells
+     * `` AS `where` `` from a WHERE clause. A scan that cut clauses out of it stopped at the alias
+     * and never saw the JOIN behind it. So where a clause begins and ends is read HERE, and which
+     * table or column stands there is read from mask() at the same offset. Do not look for a
+     * forbidden word or a masked column in this reading: it hides them by design.
+     *
+     * @throws QueryGuardException whenever assertUnambiguous() refuses the statement
+     */
+    public static function syntax(string $sql): string
+    {
+        return Pcre::replaceCallback(
+            self::NAME_WORDS,
+            static fn (array $m): string => str_repeat(self::COVER, strlen($m[0])),
+            self::applyMask($sql, self::assertUnambiguous($sql), coverNames: true)
+        );
+    }
+
+    /**
      * mask() over spans already verified, so assertUnambiguous() can read the same normal
      * form without recursing into itself.
      *
      * @param  list<array{int, int, string}>  $spans
      */
-    private static function applyMask(string $sql, array $spans): string
+    private static function applyMask(string $sql, array $spans, bool $coverNames = false): string
     {
-        $masked = $sql;
+        return self::replaceSpans($sql, $spans, static fn (string $text, int $length, string $kind): string => match (true) {
+            // Keep the name, blank the quotes: `` `abc` `` → ` abc `. The name has already
+            // been checked to be an identifier, so nothing inside can read as structure.
+            $kind === self::IDENTIFIER && ! $coverNames => ' '.substr($text, 1, -1).' ',
+            $kind === self::IDENTIFIER => '`'.str_repeat(self::COVER, $length - 2).'`',
+            // Keep the quotes, blank the content: `'abc'` → `'   '`.
+            $kind === self::LITERAL => "'".str_repeat(' ', $length - 2)."'",
+            default => str_repeat(' ', $length),
+        });
+    }
+
+    /**
+     * The statement with each span rewritten and the text between them untouched. One pass that
+     * appends: replacing inside the string copied all of it for every literal, which took seconds
+     * on a statement of 64 KB. The replacement must keep the length.
+     *
+     * @param  list<array{int, int, string}>  $spans  in the order they appear
+     * @param  callable(string, int, string): string  $replace  (text, length, kind)
+     */
+    private static function replaceSpans(string $sql, array $spans, callable $replace): string
+    {
+        $result = '';
+        $position = 0;
 
         foreach ($spans as [$offset, $length, $kind]) {
-            if ($kind === self::IDENTIFIER) {
-                // Keep the name, blank the quotes: `` `abc` `` → ` abc `. The name has already
-                // been checked to be an identifier, so nothing inside can read as structure.
-                $masked[$offset] = ' ';
-                $masked[$offset + $length - 1] = ' ';
-
-                continue;
-            }
-
-            if ($kind === self::LITERAL) {
-                // Keep the quotes, blank the content: `'abc'` → `'   '`.
-                $masked = substr_replace($masked, str_repeat(' ', $length - 2), $offset + 1, $length - 2);
-
-                continue;
-            }
-
-            $masked = substr_replace($masked, str_repeat(' ', $length), $offset, $length);
+            $result .= substr($sql, $position, $offset - $position).$replace(substr($sql, $offset, $length), $length, $kind);
+            $position = $offset + $length;
         }
 
-        return $masked;
+        return $result.substr($sql, $position);
     }
 
     /**
@@ -179,22 +232,19 @@ final class SqlQuoteScanner
      */
     public static function stripComments(string $sql): string
     {
-        $stripped = $sql;
-
-        foreach (self::assertUnambiguous($sql) as [$offset, $length, $kind]) {
-            if ($kind === self::COMMENT) {
-                $stripped = substr_replace($stripped, str_repeat(' ', $length), $offset, $length);
-            }
-        }
-
-        return $stripped;
+        return self::replaceSpans(
+            $sql,
+            self::assertUnambiguous($sql),
+            static fn (string $text, int $length, string $kind): string => $kind === self::COMMENT ? str_repeat(' ', $length) : $text
+        );
     }
 
     /**
      * Scan under both escaping rules and require them to agree; return the spans. Also the
      * single place that refuses control bytes, a backslash or a double quote outside a
-     * literal (via scan()), a back-quoted identifier that is not one, and a number glued to
-     * the next word — the refusals every `\b` keyword scan downstream relies on.
+     * literal (via scan()), a back-quoted identifier that is not one, a byte outside ASCII in
+     * the structure, and a number glued to the next word — the refusals every `\b` keyword scan
+     * downstream relies on.
      *
      * Public so a caller that only needs the VERDICT (the predicate guard, which keeps its
      * own collapsing for shape matching) can get it without also taking this class's normal
@@ -205,10 +255,15 @@ final class SqlQuoteScanner
      *
      * @throws QueryGuardException on a control byte, an unterminated or mode-dependent quote,
      *                             a structural double quote or backslash, an identifier that
-     *                             is not one, or a number glued to the next word
+     *                             is not one, a structural byte outside ASCII, or a number
+     *                             glued to the next word
      */
     public static function assertUnambiguous(string $sql): array
     {
+        if ($sql === self::$verified[0]) {
+            return self::$verified[1];
+        }
+
         // Before any parsing: a byte scan, so the check that guards the parsers cannot fail
         // the way they can. See REFUSED_BYTES for the class this closes.
         if (strcspn($sql, self::REFUSED_BYTES) !== strlen($sql)) {
@@ -251,18 +306,40 @@ final class SqlQuoteScanner
                 // field, precisely the text it had just declined to record as a statement.
                 // An operator does not need the bytes to fix their query; they wrote them.
                 throw new QueryGuardException(
-                    'A back-quoted identifier may only contain letters, digits, `_` and `$` — the one at '
+                    'A back-quoted identifier may only contain ASCII letters, digits, `_` and `$` — the one at '
                     ."offset {$offset} ({$length} bytes) does not, and its content would otherwise be read as SQL."
                 );
             }
         }
 
-        // Last, on the verified spans: a number glued to the next word (see GLUED_NUMBER).
-        if (Pcre::matches(self::GLUED_NUMBER, strtolower(self::applyMask($sql, $withEscapes)))) {
+        $structure = self::applyMask($sql, $withEscapes);
+
+        // On the verified spans: a number glued to the next word (see GLUED_NUMBER).
+        if (Pcre::matches(self::GLUED_NUMBER, strtolower($structure))) {
             throw new QueryGuardException('A number glued to a following word is not allowed; separate them with a space.');
         }
 
+        // The server takes any byte from 0x80 up as part of a name, while every scan here reads
+        // names as ASCII words: `klienciż` came out as the table `klienci`, so the rules of
+        // another table applied. Refused rather than read, because a name is also compared with
+        // the config under PHP's idea of case, not the server's. A byte scan, not a pattern.
+        if (strcspn($structure, self::nonAsciiBytes()) !== strlen($structure)) {
+            throw new QueryGuardException(
+                'A character outside ASCII is only allowed inside a string literal; the name of a table, '
+                .'column or alias may only contain ASCII letters, digits, `_` and `$`.'
+            );
+        }
+
+        self::$verified = [$sql, $withEscapes];
+
         return $withEscapes;
+    }
+
+    private static function nonAsciiBytes(): string
+    {
+        static $bytes = null;
+
+        return $bytes ??= implode('', array_map('chr', range(0x80, 0xFF)));
     }
 
     /**

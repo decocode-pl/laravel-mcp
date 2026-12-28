@@ -3,6 +3,77 @@
 All notable changes to `decocode/laravel-mcp` are documented here.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.4.1] - 2026-12-28
+
+**Upgrade on every installation; every version since 0.3.0 is affected.** This release closes a leak of personal data to
+people who already have access to `read_query`. There is no migration and no configuration to change. From 0.4.0 run
+`composer update decocode/laravel-mcp`; from 0.3 see "Upgrading from 0.3" below.
+
+### Security — a table's masking rules could be avoided by spelling a name differently
+`masking.table_patterns` applies only while `read_query` knows which table it reads. The guard looked for clauses in a
+text from which the back-ticks had already been removed, so a name could pass for a keyword, and part of the query was
+never checked. On MySQL 8.4 and MariaDB 10.11 each of these ran, and those marked * returned values that should have been
+masked or blocked:
+
+- `` FROM `shop`.`customers` `` and `FROM shop . customers` *: the schema was taken for the table.
+- `` FROM orders AS `where` JOIN customers ``, `FROM orders where$a JOIN customers` and
+  `FROM orders USE INDEX FOR JOIN (PRIMARY) JOIN customers` *: the second table was not seen.
+- `SELECT name, t.from FROM customers t` *: a column named `from` was taken for the clause.
+- `` ORDER BY id, `limit`, 2 ``, `ORDER BY (2)`, `ORDER BY +2`: the rows came back in the order of a masked column.
+- A `$` or a leading digit in the name of a blocked table (`pay$log`) *: `read.blocked_tables` did not match it.
+
+Columns masked by name everywhere (`masking.patterns`) stayed masked in all of these. Whether anyone used them is
+visible in `mcp_audit_log`: the statements that ran are stored there.
+
+The guard now reads clauses from a text in which every name is covered, takes the table from its position in it, and
+refuses a `FROM` it does not recognise in full.
+
+### Security — the value of a masked column under another name
+- **`_rowid`** *: MySQL and MariaDB answer to it with the table's integer key. If that key is a masked column,
+  `SELECT _rowid FROM t` returned its value and `read_query` and `count_rows` accepted any condition on it. Both tools now
+  refuse the name.
+- **System tables** *: the server keeps samples of real values, records under a lock and the text of statements in tables
+  of its own, such as `information_schema.column_statistics` (MySQL 8, if somebody created a histogram),
+  `mysql.column_stats` (MariaDB) or `performance_schema.data_locks`. The grants this package prints give the MCP user
+  only the first of these. The schemas `mysql`, `performance_schema` and `sys` and the tables `column_statistics`,
+  `column_stats`, `processlist`, `innodb_*`, `optimizer_trace`, `slave_status` and `query_cache_info` are now always
+  blocked, also when your published config lists its own `read.blocked_tables`.
+
+### Changed — what `read_query` refuses now
+- A `FROM` other than `[schema.]table [PARTITION (…)] [[AS] alias] [USE/FORCE/IGNORE INDEX (…)]`.
+- Sorting or grouping by a position in any spelling (`2`, `(2)`, `+2`, `TRUE`, `ROLLUP(2)`), and `ORDER BY NULL`:
+  sort by the name of a column instead.
+- **A name with a character outside ASCII,** also in `count_rows`: such a table or column can no longer be read with
+  these two tools. String literals may contain any character, as before.
+- The name `_rowid` and the system tables listed above, in both tools. A column or an alias of your own with one of these
+  names is refused with them, and a table of your own with such a name also disappears from `schema_describe` and from the
+  printed grants.
+- `GROUP BY GROUPING SETS (…)`, which no server supported here accepts.
+- `BETWEEN` anywhere in a condition that names a `masking.filterable` column, in both tools: `'m' BETWEEN 'a' AND code = 'x'`
+  *compares* the hidden value with a range, so repeated questions could narrow it down. Without such a column `BETWEEN`
+  works as before.
+- `EXPLAIN` and `DESCRIBE` of a `SELECT` with a condition on a `masking.filterable` column: with a histogram or a prefix index
+  the estimates of the plan followed the hidden values. `EXPLAIN` of any other `SELECT` works as before.
+- `GROUP BY` and `ORDER BY` in the condition of `count_rows` also when a comment stands between the two words.
+- Every `SHOW` other than `TABLES`, `TABLE STATUS`, `OPEN TABLES`, `COLUMNS`, `INDEX`, `DATABASES`, `TRIGGERS`, `EVENTS`,
+  `VARIABLES`, `STATUS`, `ENGINES`, `COLLATION` and `CHARACTER SET`. The others can answer with the text of statements, with
+  values (`SHOW WARNINGS`, `SHOW ENGINE INNODB STATUS`) or, on MariaDB, with a password hash (`SHOW GRANTS`).
+
+### Fixed
+- The refusal of a `WITH` no longer suggests a subquery, which `read_query` refuses as well.
+- A table whose name starts with a digit (`2fa_codes`), a column named `from` and an alias spelled like a keyword no
+  longer make `read_query` refuse the query.
+- `ORDER BY FIELD(status, 2, 3)` is no longer taken for a sort by position.
+- The checks of a long statement are no longer quadratic in its length.
+
+### Known limits
+None of these is new, and none is closed by this release. The README describes them under "Known limits of masking":
+- **A masked key inside a JSON or serialized column** is masked in the output, but a condition on that column
+  (`payload LIKE '%"email":"a%'`), sorting by it and `DISTINCT` still depend on the hidden value. Until a later release
+  closes this, mask such a column as a whole with `masking.table_patterns` where it holds personal data.
+- Without an `ORDER BY` the rows may come back in the order of an index on a masked column.
+- `PARTITION (…)` filters by the hidden value in a table partitioned by a masked column.
+
 ## [0.4.0] - 2026-12-27
 
 The diagnostics behave as before; what changes for them is the library underneath. The new module for public servers

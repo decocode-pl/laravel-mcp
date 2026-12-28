@@ -216,6 +216,17 @@ it('scans identifiers with a leading digit (back-ticked column names)', function
     expect($masker->firstMaskedIdentifier('where id > 500'))->toBeNull();
 });
 
+it('scans a name with $ as one name (0.4.1)', function () {
+    $masker = new ColumnMasker(['pay$code', 'code'], [], [], '[masked]');
+
+    expect($masker->maskedIdentifiers('where t.pay$code = 1 and `PAY$CODE` > 2'))->toBe(['pay$code', 'PAY$CODE', 'code', 'CODE']);
+    // The parts of a name still count, as before: refusing too much is the safe direction here.
+    expect($masker->firstMaskedIdentifier('where x$code = 1'))->toBe('code');
+    expect($masker->firstMaskedIdentifier('where code$x = 1'))->toBe('code');
+    expect($masker->firstMaskedIdentifier('where x$codes = 1 or pay$x = 1'))->toBeNull();
+    expect($masker->firstMaskedIdentifier('where x$code = code'))->toBe('code');
+});
+
 it('honours per-table masking when scanning a fragment', function () {
     // `name` is PII only in customers (a table pattern), plain elsewhere.
     $masker = new ColumnMasker(

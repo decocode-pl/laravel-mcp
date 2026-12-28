@@ -73,6 +73,11 @@ it('refuses every shape that would make a masked value searchable rather than co
     'greater than' => ["voucher_code > 'a'"],
     'less or equal' => ["voucher_code <= 'z'"],
     'between' => ["voucher_code BETWEEN 'a' AND 'z'"],
+    'the AND of a between' => ["'m' BETWEEN 'a' AND voucher_code = '1'"],
+    'the AND of a not between' => ["'m' NOT BETWEEN 'a' AND voucher_code = '1'"],
+    'the AND of a between in parentheses' => ["('m' between ('a') and voucher_code IN ('1'))"],
+    'a between with IS NULL' => ["'m' BETWEEN 'a' AND voucher_code IS NULL"],
+    'a between on another column' => ["id BETWEEN 1 AND 5 AND voucher_code = 'x'"],
     'not equal' => ["voucher_code != 'a'"],
     'ansi not equal' => ["voucher_code <> 'a'"],
     'null-safe equal' => ["voucher_code <=> 'a'"],
@@ -301,6 +306,8 @@ it('refuses a predicate that is not a plain boolean expression', function (strin
 })->with([
     'set operation' => ["1=1 UNION SELECT voucher_code FROM gift_card_items"],
     'injected group by' => ['1=1 GROUP BY voucher_code'],
+    'injected group by with a comment' => ['1=1 GROUP/**/BY id'],
+    'injected order by with a comment' => ['1=1 ORDER/* x */BY id'],
     'injected order by' => ['1=1 ORDER BY voucher_code'],
     'injected having' => ['1=1 HAVING count(*) > 5'],
     'subquery' => ['order_id IN (SELECT id FROM orders)'],
@@ -606,4 +613,61 @@ it('collapses single-quoted literals idempotently, the scanner\'s way', function
     // A double quote outside a literal is refused upstream, so it can never reach a shape.
     expect(fn () => MaskedPredicateGuard::collapseSingleQuotedLiterals('a = "x"'))
         ->toThrow(QueryGuardException::class);
+});
+
+it('reads a column name with $ as one name (0.4.1)', function () {
+    $guard = new MaskedPredicateGuard(
+        new ColumnMasker(
+            patterns: ['code', 'code$', '$code', 'pay$code'],
+            allowlist: [],
+            partial: [],
+            placeholder: '[masked]',
+            scrubJson: false,
+            filterable: ['items' => ['code', 'code$', '$code', 'pay$code']],
+        ),
+        new QueryGuard,
+    );
+
+    foreach (['code', 'code$', '$code', 'pay$code', '`pay$code`', 'x$t.code', 'items.pay$code'] as $column) {
+        $name = trim(substr((string) strrchr('.'.$column, '.'), 1), '`');
+
+        expect($guard->assertPredicate("{$column} = 'SECRET'", 'items'))->toContain($name);
+        expect($guard->redactMaskedLiterals("{$column} = 'SECRET'", [$name]))->toBe("{$name} = [redacted]");
+
+        // The residue of a refused shape has to be found, also when the name ends with `$`.
+        foreach (["{$column} LIKE 'S%'", "{$column} > 'S'", "LENGTH({$column}) = '6'", "{$column} = id"] as $probe) {
+            expect(fn () => $guard->assertPredicate($probe, 'items'))->toThrow(QueryGuardException::class);
+        }
+    }
+
+    // A column that merely contains the name is refused with it, as before: too much, not too little.
+    foreach (["x\$code LIKE 'a%'", "code\$x > 'a'", "x\$code = 'S'", "code = 'S' AND x\$code LIKE 'a%'"] as $probe) {
+        expect(fn () => $guard->assertPredicate($probe, 'items'))->toThrow(QueryGuardException::class, 'may only be compared');
+    }
+    expect($guard->assertPredicate("x\$codes LIKE 'a%' AND code = 'S'", 'items'))->toBe(['code']);
+
+    // A name that ends or starts like a connector does not connect anything.
+    foreach (["x\$and code = 'S'", "code = 'S' and\$x"] as $probe) {
+        expect(fn () => $guard->assertPredicate($probe, 'items'))->toThrow(QueryGuardException::class, 'must stand on its own');
+    }
+});
+
+it('finds a refused shape of a name with $ whose parts are not masked (0.4.1)', function () {
+    $columns = ['pay$', '$key'];
+    $guard = new MaskedPredicateGuard(
+        new ColumnMasker(patterns: $columns, allowlist: [], partial: [], placeholder: '[masked]', scrubJson: false, filterable: ['items' => $columns]),
+        new QueryGuard,
+    );
+
+    foreach ($columns as $column) {
+        expect($guard->assertPredicate("{$column} = 'S'", 'items'))->toBe([$column]);
+
+        foreach (["{$column} LIKE 'S%'", "{$column} > 'S'", "LENGTH({$column}) = '6'"] as $probe) {
+            expect(fn () => $guard->assertPredicate($probe, 'items'))->toThrow(QueryGuardException::class, 'may only be compared');
+        }
+    }
+
+    // A longer name is another column, and is only refused when a masked name shows up in it as a piece.
+    expect($guard->assertPredicate("pay\$\$x LIKE 'a%' AND pay\$ = 'S'", 'items'))->toBe(['pay$']);
+    expect(fn () => $guard->assertPredicate("x\$key LIKE 'a%' AND \$key = 'S'", 'items'))->toThrow(QueryGuardException::class);
 });

@@ -36,6 +36,8 @@ namespace Decocode\LaravelMcp\Security;
  *       a parenthesis, or the fragment's edge. Anything else abutting the term
  *       (an operator, a literal, another term) means the predicate was composed in
  *       a way that changes what we verified.
+ * `AND` is such a delimiter only while it is a connector. The one that belongs to a BETWEEN is
+ * not, so a fragment that names a filterable column may not contain BETWEEN at all.
  *
  * INPUT CONTRACT: none — assertPredicate() collapses string literals itself, so a
  * caller cannot forget to (an earlier cut left that to the tool, in a comment, with
@@ -227,7 +229,8 @@ class MaskedPredicateGuard
         }
 
         if (trim($fragment) !== '') {
-            if (Pcre::matches('/\b(union|intersect|except|group\s+by|order\s+by|having)\b/i', $fragment)) {
+            // From the mask, not from $fragment, which keeps comments: `GROUP/**/BY` is GROUP BY.
+            if (Pcre::matches('/\b(union|intersect|except|group\s+by|order\s+by|having)\b/i', SqlQuoteScanner::mask($rawFragment))) {
                 throw new QueryGuardException(
                     'The condition may only be a boolean expression (no set operations, GROUP BY, '
                     .'ORDER BY or HAVING).'
@@ -412,6 +415,19 @@ class MaskedPredicateGuard
             );
         }
 
+        // The AND of a BETWEEN is no connector: `'m' BETWEEN 'a' AND code = 'x'` compares the RANGE
+        // `'a' … code` and then its result with 'x', so a term that looks vouched for would search
+        // for the value. Refused as a word, wherever it stands, instead of pairing the ANDs.
+        // Literals are already collapsed here, so only the word itself can match.
+        if (Pcre::matches('/\bbetween\b/i', $fragment)) {
+            throw QueryGuardException::forMaskedColumns(
+                'A condition on the masked column ['.$columns[0].'] may not contain BETWEEN, also not on another column. '
+                .'Write `>=` and `<=` for the other column.',
+                [$this->masker->maskingRuleFor($columns[0], $table)],
+                'shape'
+            );
+        }
+
         // Scratch copy for shape matching only — never executed. Same normalisation the
         // redaction path uses, from the same method, so the two cannot read the text
         // differently.
@@ -424,7 +440,8 @@ class MaskedPredicateGuard
         }
 
         foreach ($columns as $column) {
-            if (Pcre::matches('/\b'.preg_quote($column, '/').'\b/', $scratch)) {
+            // Also as a piece of a longer name (`x$code`), which the masker reports as `code`.
+            if (Pcre::matches('/'.self::wholeName($column).'|\b'.preg_quote($column, '/').'\b/', $scratch)) {
                 throw QueryGuardException::forMaskedColumns(
                     "The masked column [{$column}] may only be compared for equality against a "
                     ."literal value you already hold — `{$column} = 'value'`, `{$column} IN ('a','b')` "
@@ -476,8 +493,8 @@ class MaskedPredicateGuard
             $left = substr($scratch, 0, $position);
             $right = substr($scratch, $position + strlen(self::ERASED));
 
-            $leftOk = Pcre::matches('/(?:^|\(|\b(?:'.self::CONNECTORS.'|not))\s*$/', $left);
-            $rightOk = Pcre::matches('/^\s*(?:$|\)|(?:'.self::CONNECTORS.')\b)/', $right);
+            $leftOk = Pcre::matches('/(?:^|\(|(?<![a-z0-9_$])(?:'.self::CONNECTORS.'|not))\s*$/', $left);
+            $rightOk = Pcre::matches('/^\s*(?:$|\)|(?:'.self::CONNECTORS.')(?![a-z0-9_$]))/', $right);
 
             if (! $leftOk || ! $rightOk) {
                 throw QueryGuardException::forMaskedColumns(
@@ -522,8 +539,7 @@ class MaskedPredicateGuard
         // tokens" at every position where a separator is required, and the one place that
         // was missed (`\s+in`) leaked a plaintext credential into the audit log. Word
         // boundaries are look-arounds so a qualifier can be matched with the column.
-        $ident = '[a-z0-9_]+';
-        $c = '(?:'.$ident.'\s*\.\s*)?(?<![a-z0-9_])'.preg_quote($column, '/').'(?![a-z0-9_])';
+        $c = '(?:[a-z0-9_$]+\s*\.\s*)?'.self::wholeName($column);
 
         return [
             // Tests presence, not a value — so it consumes no guess and hides no literal.
@@ -532,6 +548,16 @@ class MaskedPredicateGuard
             'in' => '/'.$c.'\s+in\s*\(\s*('.$literal.'(?:\s*,\s*'.$literal.')*)\s*\)/i',
             'eq' => '/'.$c.'\s*=\s*'.$literal.'|'.$literal.'\s*=\s*'.$c.'/i',
         ];
+    }
+
+    /**
+     * The column as a whole name. Look-arounds over the characters of a name, not `\b`: `$`
+     * belongs to a name but is no word character, so `\b` never matches after `code$` and would
+     * find `code` inside `x$code`, which is another column.
+     */
+    private static function wholeName(string $column): string
+    {
+        return '(?<![a-z0-9_$])'.preg_quote($column, '/').'(?![a-z0-9_$])';
     }
 
     /**

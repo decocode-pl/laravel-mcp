@@ -136,3 +136,76 @@ it('refuses a double quote outside a literal (its meaning depends on sql_mode)',
 it('leaves a double quote INSIDE a literal alone (JSON values still work)', function () {
     expect(SqlQuoteScanner::mask('WHERE payload = \'{"a":1}\''))->toBe("WHERE payload = '       '");
 });
+
+// ---- the reading of the syntax: names covered (0.4.1) --------------------------------
+
+/** The syntax reading with the cover shown as `~`. */
+function syntaxOf(string $sql): string
+{
+    return str_replace("\x01", '~', SqlQuoteScanner::syntax($sql));
+}
+
+it('covers every name that a keyword scan could take for syntax', function (string $sql, string $expected) {
+    expect(syntaxOf($sql))->toBe($expected);
+})->with([
+    'back-quoted' => ['FROM orders AS `where` JOIN x', 'FROM orders AS `~~~~~` JOIN x'],
+    'after a dot' => ['t.from, t.`from`', '~.~~~~, t.`~~~~`'],
+    'after a quoted schema' => ['`shop`.order', '`~~~~`.~~~~~'],
+    // The server reads a keyword here, so this must stay visible.
+    'after a dot and a space' => ['shop . order', 'shop . order'],
+    'after a dot and a comment' => ['shop./**/order', 'shop.    order'],
+    'before a dot' => ['limit.id, a+FROM.x_1, shop.order.id', '~~~~~.~~, a+~~~~.~~~, ~~~~.~~~~~.~~'],
+    // Keywords again: a space, a comment or a back-tick on that side.
+    'before a dot, not touching a name' => ['limit .id limit. id limit/**/.id limit.`id`', 'limit .~~ limit. id limit    .~~ limit.`~~`'],
+    'numbers are not names' => ['1.5, limit 2.0', '1.~, limit 2.~'],
+    'word with $' => ['where$a x$from $limit a$', '~~~~~~~ ~~~~~~ ~~~~~~ ~~'],
+    'upper case' => ['T.FROM, WHERE$A, @LIMIT', '~.~~~~, ~~~~~~~, @~~~~~'],
+    'variables' => ['@limit, @a.limit, @@global.limit', '@~~~~~, @~.~~~~~, @@~~~~~~.~~~~~'],
+    'keywords and plain names stay' => ['SELECT a_1 FROM t WHERE 1=1', 'SELECT a_1 FROM t WHERE 1=1'],
+    'no space after a quoted name' => ['`t`WHERE', '`~`WHERE'],
+    'literals and comments' => ["'a.from' /* t.from */ x", "'      '              x"],
+]);
+
+it('keeps both readings aligned with the statement', function (string $sql) {
+    $names = SqlQuoteScanner::mask($sql);
+    $syntax = SqlQuoteScanner::syntax($sql);
+
+    expect(strlen($names))->toBe(strlen($sql));
+    expect(strlen($syntax))->toBe(strlen($sql));
+
+    // Byte by byte: the syntax reading is the names reading, a cover, or the quote of a name.
+    for ($i = 0; $i < strlen($sql); $i++) {
+        expect($syntax[$i] === $names[$i] || $syntax[$i] === "\x01" || ($syntax[$i] === '`' && $sql[$i] === '`'))->toBeTrue();
+    }
+})->with([
+    "SELECT `a`, t.from, x\$y FROM `shop`.`t` /* `c` */ WHERE a = 'it''s `x`.from' ORDER BY `limit`, 2 -- end",
+    "SELECT 'Łódź', t.`b` FROM t\n.\tx WHERE @a.b = 1.5",
+    '', '`a`', 'a.b.c.d', '$', '@', '.',
+]);
+
+it('refuses a byte outside ASCII unless a literal or a comment holds it', function (string $sql) {
+    foreach (['mask', 'syntax', 'stripComments', 'assertUnambiguous'] as $reader) {
+        expect(fn () => SqlQuoteScanner::{$reader}($sql))->toThrow(QueryGuardException::class, 'ASCII letters, digits, `_` and `$`');
+    }
+})->with(['FROM klienciż', 'FROM `klienciż`', "imię = 'x'", "a\u{00A0}b", "a\xffb", "a\x80b"]);
+
+it('accepts bytes outside ASCII in literals and comments', function () {
+    expect(SqlQuoteScanner::stripComments("a = 'żółw' /* ż */ # ż"))->toStartWith("a = 'żółw'");
+});
+
+it('repeats a refusal and never answers for another statement', function () {
+    $good = "SELECT `a`, 'x' /* c */ FROM t";
+
+    foreach ([1, 2] as $ignored) {
+        expect(SqlQuoteScanner::mask($good))->toBe("SELECT  a , ' '         FROM t");
+        expect(fn () => SqlQuoteScanner::mask($good." WHERE a = 'x"))->toThrow(QueryGuardException::class);
+        // Refused by the last checks, twice in a row.
+        expect(fn () => SqlQuoteScanner::mask('SELECT 1.0UNION'))->toThrow(QueryGuardException::class, 'glued');
+        expect(fn () => SqlQuoteScanner::mask('SELECT 1.0UNION'))->toThrow(QueryGuardException::class, 'glued');
+        expect(fn () => SqlQuoteScanner::syntax('SELECT ż'))->toThrow(QueryGuardException::class, 'ASCII');
+        expect(fn () => SqlQuoteScanner::syntax('SELECT ż'))->toThrow(QueryGuardException::class, 'ASCII');
+        expect(SqlQuoteScanner::mask("SELECT 'yy' FROM t"))->toBe("SELECT '  ' FROM t");
+        expect(SqlQuoteScanner::stripComments($good))->toBe("SELECT `a`, 'x'         FROM t");
+        expect(SqlQuoteScanner::mask(''))->toBe('');
+    }
+});

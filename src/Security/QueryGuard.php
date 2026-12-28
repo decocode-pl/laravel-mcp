@@ -36,6 +36,11 @@ class QueryGuard
         //    later statement on the same connection can test the variable against literals.
         // Bare `into` subsumes the two phrases above; they stay for their clearer message.
         'procedure', 'into',
+        // 0.4.1. Not a keyword: MySQL and MariaDB resolve `_rowid` to the table's integer key when
+        // the key is one column (the primary key, or without one a UNIQUE NOT NULL). It is a
+        // masked column under a name no masking rule can match, so its value came back unmasked
+        // and every predicate on it passed.
+        '_rowid',
     ];
 
     /**
@@ -51,7 +56,15 @@ class QueryGuard
     /**
      * @var list<string>
      */
-    private const ALLOWED_STARTS = ['select', 'with', 'show', 'desc', 'explain'];
+    private const ALLOWED_STARTS = ['select', 'with', 'show', 'desc', 'describe', 'explain'];
+
+    /**
+     * SHOW describes the schema and the server. A list of allowed forms, because a list of refused
+     * ones missed a form every time it was reviewed.
+     */
+    private const SCHEMA_SHOW = '/^show\s+(?:(?:full|extended|global|session|local)\s+)*(?:tables|table\s+status|open\s+tables'
+        .'|columns|fields|index|indexes|keys|databases|schemas|triggers|events|variables|status|engines|collation'
+        .'|character\s+set|charset)(?![a-z0-9_$])/';
 
     /**
      * Statement prefixes that wrap a SELECT without changing which rows it selects.
@@ -81,7 +94,47 @@ class QueryGuard
      * clause, which MySQL rejects as a syntax error — a defence resting on the order two
      * unrelated methods happen to build a string in. One list cannot disagree with itself.
      */
-    private const CLAUSE_KEYWORDS = 'where|having|group\s+by|order\s+by|limit|offset|procedure|into|for|lock|window';
+    private const CLAUSE_KEYWORDS = self::SORT_ENDS.'|offset';
+
+    /**
+     * The clause keywords that end an ORDER BY / GROUP BY. OFFSET is left out: MySQL does not
+     * reserve it, so `ORDER BY offset, 2` sorts by a column of that name and then by position.
+     */
+    private const SORT_ENDS = 'where|having|group\s+by|order\s+by|limit|procedure|into|for|lock|window|fetch';
+
+    /** What needs something behind it, so a term cannot end there. */
+    private const OPERATOR = '(?:[-+*\/%<>=!&|^~.@{]|\b(?:div|mod|and|or|xor|not|is|like|rlike|regexp|between|in|collate|binary|case|when|then|else))';
+
+    /** A single-table SELECT has one ORDER BY and one GROUP BY; the rest is for GROUP_CONCAT(… ORDER BY …). */
+    private const MAX_SORT_CLAUSES = 32;
+
+    /**
+     * One name in the syntax reading (see SqlQuoteScanner::syntax()): covered with its
+     * back-ticks, covered without, or a bare word. A bare word that opens the next part of the
+     * statement is not a name, and neither is a number. Possessive, so a name is never split.
+     */
+    private const NAME = '(?:`\x01++`|\x01++|(?!(?:as|on|using|join|straight_join|inner|cross|left|right|natural|lateral'
+        .'|partition|use|force|ignore|select|from|union|group|order|'.self::SORT_ENDS.')\b|\d++\b)[a-z0-9_]++)';
+
+    /** What may stand between the parentheses of PARTITION (…) and of an index hint: names only. */
+    private const NAME_LIST = '\([a-z0-9_`\x01\s,]*+\)';
+
+    /**
+     * The only FROM read_query accepts, as the grammar has it: `[schema .] table [PARTITION (…)]
+     * [[AS] alias] [index hint …]` and then the end of the clause. Group 1 is the table.
+     *
+     * An allow-list on purpose. The version before cut the clause at the first keyword and then
+     * looked for a JOIN in what was left, so whatever moved the cut hid the second table: an
+     * alias spelled like a keyword, or the FOR JOIN of an index hint. Here a FROM that is not
+     * understood to its last byte is refused, whatever the reason. Whitespace is possessive too:
+     * nothing that follows it starts with a space, and giving it back made 64 KB of blanked
+     * comment cost seconds.
+     */
+    private const SINGLE_TABLE = '/\Gfrom\b\s*+(?:'.self::NAME.'\s*+\.\s*+)?('.self::NAME.')'
+        .'(?:\s*+\bpartition\s*+'.self::NAME_LIST.')?'
+        .'(?:(?:\s*+\bas\b)?\s*+'.self::NAME.')?'
+        .'(?:\s*+\b(?:use|force|ignore)\s++(?:index|key)(?:\s++for\s++(?:join|order\s++by|group\s++by))?\s*+'.self::NAME_LIST.')*'
+        .'\s*+(?=;?\s*+\z|(?:where|having|limit|(?:group|order)\s++by)\b)/';
 
     public function validate(string $sql): void
     {
@@ -103,13 +156,24 @@ class QueryGuard
         $lower = $this->normalize($sql);
 
         if (! $this->startsWithAllowed($lower)) {
-            throw new QueryGuardException('Only read queries (SELECT/WITH/SHOW/DESCRIBE/EXPLAIN) are allowed.');
+            throw new QueryGuardException('Only read queries (SELECT/SHOW/DESCRIBE/EXPLAIN) are allowed.');
         }
 
         foreach (self::FORBIDDEN as $keyword) {
             if ($this->containsKeyword($lower, $keyword)) {
                 throw new QueryGuardException("Forbidden keyword detected: {$keyword}");
             }
+        }
+
+        // The other forms answer with the text of statements, with values or with a password hash:
+        // the warning after an EXPLAIN is the rewritten query with the values of the rows already
+        // read, the InnoDB status prints the records in a deadlock, a replica repeats the statement
+        // that failed, and MariaDB shows the hash of the account in its grants.
+        if (str_starts_with($lower, 'show') && ! Pcre::matches(self::SCHEMA_SHOW, $lower)) {
+            throw new QueryGuardException(
+                'This SHOW is not allowed. Allowed: TABLES, TABLE STATUS, OPEN TABLES, COLUMNS, INDEX, DATABASES, TRIGGERS, EVENTS, '
+                .'VARIABLES, STATUS, ENGINES, COLLATION, CHARACTER SET.'
+            );
         }
     }
 
@@ -153,7 +217,7 @@ class QueryGuard
         $lower = $this->planStatement($this->normalize($sql));
 
         if (str_starts_with($lower, 'with ') || $lower === 'with') {
-            throw new QueryGuardException('CTEs (WITH) are not supported by read_query; inline them as subqueries.');
+            throw new QueryGuardException('CTEs (WITH) are not allowed in read_query; query one table at a time.');
         }
 
         // Set operations graft a second SELECT's columns under the FIRST SELECT's
@@ -190,10 +254,7 @@ class QueryGuard
             return;
         }
 
-        $projection = trim($this->extractProjection($lower));
-
-        // Strip a leading DISTINCT / ALL modifier before inspecting items.
-        $projection = Pcre::replace('/^(distinct|all)\b\s*/', '', $projection);
+        $projection = $this->select($sql)['projection'] ?? '';
 
         if ($projection === '') {
             throw new QueryGuardException('Empty projection.');
@@ -216,58 +277,79 @@ class QueryGuard
             }
         }
 
-        // read_query must resolve to EXACTLY ONE source table. A JOIN, a comma-join,
-        // or an unparseable/ambiguous FROM (e.g. a first table named after a clause
-        // keyword — `FROM `order` JOIN …`) leaves table-qualified masking
-        // (table_patterns / table_allowlist) unable to attribute columns to a table,
+        // read_query must resolve to EXACTLY ONE source table. Otherwise table-qualified
+        // masking (table_patterns / table_allowlist) cannot attribute columns to a table,
         // so it silently falls back to name-based masking and a column masked only
-        // per-table (e.g. customers.name) leaks. Deny on doubt: if there is a FROM
-        // but singleTableFrom() cannot pin it to one table, refuse — do not guess.
-        // This closes the whole class (JOIN/comma/reserved-word/unparseable) with a
-        // single check instead of pattern-matching each shape. count_rows and
-        // order_inspect own their SQL and never reach here. Checked AFTER the
-        // projection loop, which has already rejected functions/aliasing.
+        // per-table (e.g. customers.name) leaks. Deny on doubt: if there is a FROM — in
+        // the reading that also shows names, so a query is refused rather than waved
+        // through when the two disagree — but singleTableFrom() cannot pin it to one
+        // table, refuse, do not guess. count_rows and order_inspect own their SQL and
+        // never reach here. Checked AFTER the projection loop, which has already
+        // rejected functions/aliasing.
         if (Pcre::matches('/\bfrom\b/', $lower) && $this->singleTableFrom($sql) === null) {
             throw new QueryGuardException(
-                'read_query requires a single, unambiguous source table — JOINs, '
-                .'comma-joins and multi-table FROM are not allowed (they evade '
-                .'table-qualified masking). Query one table at a time, or use '
-                .'count_rows / order_inspect.'
+                'read_query reads one table at a time, written as `FROM [schema.]table [alias]`, optionally '
+                .'with PARTITION (…) or USE / FORCE / IGNORE INDEX (…). JOINs, comma-joins and any other '
+                .'FROM are not allowed (they evade table-qualified masking). Put back-ticks around a name '
+                .'that is a keyword, and use count_rows / order_inspect for the rest.'
             );
         }
     }
 
     /**
-     * Isolate the FROM clause of a normalized (comment/string-stripped, whitespace-
-     * collapsed) lower-case SQL: the text after the first top-level FROM up to the
-     * next clause keyword. Null when there is no FROM. Shared by guardProjection()'s
-     * single-table check and singleTableFrom() so both read the same clause boundary.
+     * The parts of a SELECT (bare or under EXPLAIN / DESCRIBE), or null for anything else.
+     * The one place that decides where the projection ends and the FROM clause begins, so the
+     * projection guard and the table resolution cannot disagree about it.
      *
-     * The clause-keyword split requires WHITESPACE before the keyword (`\s+`, not a
-     * bare `\b`): otherwise a table named after a reserved word and back-ticked
-     * (`FROM `order` JOIN …`) would split on the `order` INSIDE the back-ticks,
-     * truncating the clause before the JOIN and hiding a multi-table FROM. With
-     * `\s+`, a real clause keyword (always preceded by space) still ends the clause,
-     * but a back-ticked table name does not.
+     * Boundaries come from the syntax reading, text from the names reading. FROM is the first
+     * one at paren depth 0: the word is reserved, so there it can only be the clause, while
+     * `EXTRACT(YEAR FROM x)` has it deeper.
+     *
+     * @return array{syntax: string, names: string, distinct: bool, projection: string, from: ?int}|null
+     *
+     * @throws QueryGuardException
      */
-    private function fromClause(string $lower): ?string
+    private function select(string $sql): ?array
     {
-        if (preg_match('/\bfrom\s+(.+)$/s', $lower, $m) !== 1) {
+        // Refuses the wrappers this guard does not read (see planStatement()).
+        $this->planStatement($this->normalize($sql));
+
+        $names = $this->maskPreservingOffsets($sql);
+        $syntax = strtolower(SqlQuoteScanner::syntax($sql));
+
+        $select = '/^\s*(?:(?:'.implode('|', self::PLAN_PREFIXES).')\s+)?select\b\s*(?:(distinct|all)\b)?/';
+        $found = preg_match($select, $syntax, $head);
+        Pcre::assertNoError();
+
+        if ($found !== 1) {
             return null;
         }
 
-        $parts = preg_split(
-            '/\s+(where|group|having|order|limit|union|for|into|window)\b/',
-            $m[1],
-            2
-        );
-
-        // On failure preg_split returns false, and reading [0] off it yields null → '',
-        // i.e. "this SELECT has no FROM clause" — which is how a single-table check stops
-        // resolving the table its masking decisions depend on.
+        preg_match_all('/[()]|\bfrom\b/', $syntax, $tokens, PREG_OFFSET_CAPTURE, strlen($head[0]));
         Pcre::assertNoError();
 
-        return (string) ($parts[0] ?? '');
+        $from = null;
+        $depth = 0;
+
+        foreach ($tokens[0] as [$token, $offset]) {
+            if ($token !== 'from') {
+                $depth += $token === '(' ? 1 : -1;
+            } elseif ($depth === 0) {
+                $from = $offset;
+
+                break;
+            }
+        }
+
+        $projection = substr($names, strlen($head[0]), $from === null ? null : $from - strlen($head[0]));
+
+        return [
+            'syntax' => $syntax,
+            'names' => $names,
+            'distinct' => ($head[1] ?? '') === 'distinct',
+            'projection' => trim(Pcre::replace('/\s+/', ' ', $projection)),
+            'from' => $from,
+        ];
     }
 
     /**
@@ -330,11 +412,9 @@ class QueryGuard
      * the keyword and ANY non-word char (space, `(`, `)`, `,`) or the string end, closing
      * the whole separator class in one rule rather than patching one character at a time.
      *
-     * GROUP/ORDER require their `BY`, so a back-quoted table named after a clause keyword
-     * (`` `order` ``) is not read as one. WHERE/HAVING have no BY; a table literally named
-     * `where` would only add a spurious region boundary, which widens what is scanned
-     * strictly (deny-on-doubt, never narrower) — and more than one WHERE region is refused
-     * outright below.
+     * The keywords are looked for in the syntax reading, where a name spelled like one is
+     * covered (`` `where` ``, `t.limit`, `order$a`), and the text of each region is cut from
+     * the names reading, where the masked-column scans can see every name.
      *
      * Offsets index the SQL the caller passed in, byte for byte, because SqlQuoteScanner's
      * mask is length-preserving. That is what lets read_query hand the RAW where-clause to
@@ -355,7 +435,7 @@ class QueryGuard
 
         $found = preg_match_all(
             '/\b('.self::CLAUSE_KEYWORDS.')\b/',
-            $mask,
+            strtolower(SqlQuoteScanner::syntax($sql)),
             $matches,
             PREG_OFFSET_CAPTURE
         );
@@ -405,7 +485,7 @@ class QueryGuard
         }
 
         // A single SELECT has one WHERE. A second one means the tail did not parse the way
-        // this method assumes (for instance a column back-quoted as `` `where` ``), and
+        // this method assumes, and
         // vetting one predicate while another goes unvetted is exactly the shape of hole
         // this split has to avoid.
         if (count($whereRegions) > 1) {
@@ -435,21 +515,9 @@ class QueryGuard
      */
     public function distinctProjection(string $sql): ?string
     {
-        $lower = $this->planStatement($this->normalize($sql));
+        $select = $this->select($sql);
 
-        if (! str_starts_with($lower, 'select ')) {
-            return null;
-        }
-
-        $projection = trim($this->extractProjection($lower));
-
-        // Pcre::matches, not `!== 1`: a failure here reads as "not a DISTINCT projection"
-        // and skips the dedup-oracle scan entirely.
-        if (! Pcre::matches('/^distinct\b\s*/', $projection)) {
-            return null;
-        }
-
-        return Pcre::replace('/^distinct\b\s*/', '', $projection);
+        return $select !== null && $select['distinct'] ? $select['projection'] : null;
     }
 
     /**
@@ -459,35 +527,25 @@ class QueryGuard
      * cannot see it — yet MySQL still orders/groups by the real, possibly masked
      * column, leaking its ordering. read_query refuses positional sorts
      * (deny-on-doubt); sort by an explicit column name, which the oracle guard can
-     * vet. Operates on the same normal form as filterRegions(). Each ORDER/GROUP BY
-     * clause is isolated up to the next clause keyword (so a `LIMIT 2` is never
-     * mistaken for a position), split on commas, and any bare-integer term
-     * (optionally ASC/DESC) trips it.
+     * vet. What counts as a position is decided per term, in isPosition().
      */
     public function hasPositionalSort(string $sql): bool
     {
-        $lower = $this->normalize($sql);
+        $syntax = strtolower(SqlQuoteScanner::syntax($sql));
 
-        $found = preg_match_all(
-            '/\b(?:order|group)\s+by\s+(.+?)(?=\s+(?:'.self::CLAUSE_KEYWORDS.')\b|$)/',
-            $lower,
-            $clauses
-        );
+        preg_match_all('/\b(?:order|group)\s+by\b/', $syntax, $clauses, PREG_OFFSET_CAPTURE);
 
-        // `false === 0` is false, so an engine failure used to fall THROUGH this early
-        // return into an empty loop and answer "no positional sort" — the permissive
-        // answer, from a check that exists to deny on doubt.
+        // An engine failure would read as "no sort clause", the permissive answer.
         Pcre::assertNoError();
 
-        if ($found === 0) {
-            return false;
+        // Each clause is read to its own end, so thousands of nested ones cost seconds.
+        if (count($clauses[0]) > self::MAX_SORT_CLAUSES) {
+            throw new QueryGuardException('The query has too many ORDER BY / GROUP BY clauses and was refused.');
         }
 
-        foreach ($clauses[1] as $clause) {
-            foreach (explode(',', $clause) as $term) {
-                $term = trim(Pcre::replace('/\s+(asc|desc)$/', '', trim($term)));
-
-                if ($term !== '' && ctype_digit($term)) {
+        foreach ($clauses[0] as [$keyword, $offset]) {
+            foreach ($this->sortTerms($syntax, $offset + strlen($keyword)) as $term) {
+                if ($this->isPosition($term)) {
                     return true;
                 }
             }
@@ -497,33 +555,102 @@ class QueryGuard
     }
 
     /**
-     * Substring between the leading SELECT and the first top-level FROM
-     * (paren depth 0). No FROM (e.g. `SELECT 1`) → everything after SELECT.
+     * The terms of the ORDER BY / GROUP BY whose body starts at $start, in the syntax reading.
+     *
+     * Parentheses are followed for the END of the clause too, not only for the commas:
+     * `ORDER BY SUBSTRING(a FROM 1 FOR 1), 2` has a clause keyword inside a function, and a
+     * clause cut there loses the position behind it.
+     *
+     * @return list<string>
      */
-    private function extractProjection(string $lower): string
+    private function sortTerms(string $syntax, int $start): array
     {
-        $after = substr($lower, strlen('select'));
+        preg_match_all('/[(),]|\b(?:'.self::SORT_ENDS.')\b/', $syntax, $tokens, PREG_OFFSET_CAPTURE, $start);
+        Pcre::assertNoError();
+
+        $terms = [];
         $depth = 0;
-        $length = strlen($after);
+        $end = strlen($syntax);
 
-        for ($i = 0; $i < $length; $i++) {
-            $char = $after[$i];
-
-            if ($char === '(') {
+        foreach ($tokens[0] as [$token, $offset]) {
+            if ($token === '(') {
                 $depth++;
-            } elseif ($char === ')') {
-                $depth--;
-            } elseif ($depth === 0 && substr($after, $i, 5) === ' from') {
-                // Boundary after FROM: space (` from `) or paren (` from(subquery)`).
-                $next = $after[$i + 5] ?? ' ';
+            } elseif ($depth > 0) {
+                $depth -= $token === ')' ? 1 : 0;
+            } elseif ($token === ',') {
+                $terms[] = substr($syntax, $start, $offset - $start);
+                $start = $offset + 1;
+            } else {
+                // A clause keyword, or the parenthesis this whole clause sits in. The keyword must
+                // look like one: a term cannot end in an operator, and no clause starts with a dot.
+                // Whatever fails that is a name this reading took for a keyword, and what follows
+                // it would go unread. The empty term is what isPosition() refuses.
+                if ($token !== ')' && (
+                    Pcre::matches('/'.self::OPERATOR.'\z/', rtrim(substr($syntax, $start, $offset - $start)))
+                    || str_starts_with(ltrim(substr($syntax, $offset + strlen($token), 256)), '.')
+                )) {
+                    return [''];
+                }
 
-                if ($next === ' ' || $next === '(') {
-                    return substr($after, 0, $i);
+                $end = $offset;
+
+                break;
+            }
+        }
+
+        $terms[] = substr($syntax, $start, $end - $start);
+
+        return $terms;
+    }
+
+    /**
+     * Whether the server would take this sort term for a column position, or for a constant it
+     * may treat as one. Looking for a bare digit is not enough — on MySQL 8.4 and MariaDB 10.11
+     * `(2)`, `+2`, `{x 2}` and `ROLLUP(2)` sort by the second column too, and on MariaDB
+     * `- -2` and `TRUE` — so the question is turned round: a term is a sort by a column
+     * only if it names something and does not start with a number followed by more syntax.
+     */
+    private function isPosition(string $term): bool
+    {
+        // `ROLLUP(a, 2)` is one term to the split above, and a list of terms to the server. The
+        // grammar does not nest it, so a second one inside is refused rather than followed.
+        if (Pcre::matches('/^\s*+(?:rollup|cube)\s*+\(/', $term)) {
+            foreach ($this->sortTerms($term, (int) strpos($term, '(') + 1) as $inner) {
+                if (Pcre::matches('/\b(?:rollup|cube)\b/', $inner) || $this->isPosition($inner)) {
+                    return true;
                 }
             }
         }
 
-        return $after;
+        // No server measured here knows it, but it is standard SQL, and `((id), (2))` holds a position.
+        if (Pcre::matches('/^\s*+grouping\s++sets\b/', $term)) {
+            return true;
+        }
+
+        // Nothing where a term belongs: the clause was cut at a word that is a keyword here
+        // (`ORDER BY lock, 2`), so what follows was not read. Refused, like any other doubt. The
+        // last check says the same; this one does not depend on its pattern.
+        if (trim($term) === '') {
+            return true;
+        }
+
+        // The ODBC escape `{anything expression}` is the expression itself.
+        if (str_contains($term, '{')) {
+            return true;
+        }
+
+        // `2`, `(2) DESC`, `2 OFFSET 5 ROWS`: a number that no operator takes further.
+        if (Pcre::matches('/^[\s(+-]*+(?:\d++|true|false|null)\b[\s)]*+(?![.*\/%+<>=!&|^-])/', $term)) {
+            return true;
+        }
+
+        // Otherwise it has to name something: a word that is neither a number nor one of the
+        // keywords a constant can be written with.
+        return ! Pcre::matches(
+            '/\x01|(?<![a-z0-9_])(?!(?:\d+(?:e\d+)?|0x[0-9a-f]+|0b[01]+|asc|desc|with|rollup|cube|true|false|null|unknown'
+            .'|not|is|and|or|xor|div|mod)(?![a-z0-9_]))[a-z0-9_]/',
+            $term
+        );
     }
 
     /**
@@ -579,61 +706,46 @@ class QueryGuard
 
     /**
      * The single source table of a plain SELECT, for table-qualified masking
-     * (0.3.0). Returns null — deny-on-doubt — for anything that is not
-     * unambiguously one table: non-SELECT, a JOIN or comma-join (the flat result
-     * mixes columns whose origin table we cannot tell apart), or an unparseable
-     * FROM. A null result means masking falls back to the name-based layers,
-     * i.e. exactly the pre-0.3.0 behaviour — never worse.
+     * (0.3.0), lower-cased and without its schema. Returns null — deny-on-doubt —
+     * for anything that is not unambiguously one table: non-SELECT, no FROM, or a
+     * FROM that is not one of the shapes in SINGLE_TABLE (a JOIN, a comma-join, an
+     * unknown suffix). A null result means masking falls back to the name-based
+     * layers, so read_query's guardProjection() refuses the query instead.
      *
-     * Assumes guardProjection() has already run (read_query does), which rejects
-     * CTEs, set operations and subqueries in FROM and restricts the projection to
-     * bare identifiers / `*`, so the first top-level `from` is the real one and
-     * no function like `substring(x FROM y)` can appear in the projection.
+     * The table a plan is built over (`EXPLAIN SELECT …`) counts too: its per-table
+     * masking rules decide whether the WHERE of the plan is an oracle.
      *
-     * A back-ticked table named after a clause keyword (`` `order` ``, `` `group` ``)
-     * resolves correctly: fromClause() splits on a clause keyword only when it is
-     * preceded by whitespace, so a back-ticked table name is not mistaken for the
-     * clause it shares a name with (this closed PR-001, where such a name let a
-     * JOIN slip past the single-table check). read_query's guardProjection() treats
-     * a null here as deny-on-doubt and refuses the query rather than falling back.
+     * The name is located in the syntax reading and cut from the names reading, so a
+     * table named after a keyword (`` `order` ``, `shop.where`) comes back by its
+     * name, and the schema is never taken for the table.
      */
     public function singleTableFrom(string $sql): ?string
     {
-        // The EXPLAIN wrapper is stripped first: the table a plan is built over is the one
-        // whose per-table masking rules decide whether its WHERE is an oracle. Returning
-        // null here (as it did before 0.3.5) meant `shouldMask()` was asked WITHOUT a table,
-        // so a column masked only via `table_patterns` looked unmasked and the tail guard
-        // waved the plan through.
-        $lower = $this->planStatement($this->normalize($sql));
+        $select = $this->select($sql);
 
-        // Only a plain SELECT surfaces row data that maskRow() will process.
-        if (! str_starts_with($lower, 'select ')) {
+        if ($select === null || $select['from'] === null) {
             return null;
         }
 
-        $clause = $this->fromClause($lower);
+        ['syntax' => $syntax, 'names' => $names, 'from' => $from] = $select;
 
-        if ($clause === null) {
+        $found = preg_match(self::SINGLE_TABLE, $syntax, $m, PREG_OFFSET_CAPTURE, $from);
+        Pcre::assertNoError();
+
+        if ($found !== 1) {
             return null;
         }
 
-        // A JOIN (every flavour spells `join`; `straight_join` hides it after an
-        // underscore, so match it explicitly) or a comma-join means more than one
-        // table — the flat result mixes columns we cannot attribute to one table →
-        // null. read_query already rejects these in guardProjection(); this stays
-        // as defence-in-depth for any other caller.
-        if (Pcre::matches('/\bjoin\b|\bstraight_join\b/', $clause) || str_contains($clause, ',')) {
+        // The second line of defence: JOIN is reserved, so in this reading the word is a join
+        // wherever it stands. If SINGLE_TABLE ever ended the clause too early, the second
+        // table would be in the rest of the statement.
+        $rest = substr($syntax, 0, $from).' '.substr($syntax, $from + strlen($m[0][0]));
+
+        if (Pcre::matches('/\b(?:straight_)?join\b/', $rest)) {
             return null;
         }
 
-        // First identifier = the table (optionally `db.table`, optionally
-        // back-ticked); a trailing token is an alias we ignore.
-        if (preg_match('/^\s*`?([a-z_][a-z0-9_$]*)`?(?:\.`?([a-z_][a-z0-9_$]*)`?)?/', $clause, $t) !== 1) {
-            return null;
-        }
-
-        // `db.table` → the table part; otherwise the sole identifier.
-        return ($t[2] ?? '') !== '' ? $t[2] : $t[1];
+        return trim(substr($names, $m[1][1], strlen($m[1][0])));
     }
 
     public function enforceLimit(string $sql, int $max): string
@@ -668,13 +780,8 @@ class QueryGuard
 
     private function startsWithAllowed(string $lower): bool
     {
-        foreach (self::ALLOWED_STARTS as $start) {
-            if (str_starts_with($lower, $start)) {
-                return true;
-            }
-        }
-
-        return false;
+        // The whole word: `EXPLAINx SELECT …` is no EXPLAIN to the checks that look inside one.
+        return Pcre::matches('/^(?:'.implode('|', self::ALLOWED_STARTS).')(?![a-z0-9_$])/', $lower);
     }
 
     private function containsKeyword(string $lowerSql, string $keyword): bool

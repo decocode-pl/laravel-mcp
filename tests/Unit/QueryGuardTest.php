@@ -131,6 +131,20 @@ it('guardProjection rejects aliasing and expressions that could evade masking', 
     "SELECT if(length('aaaaaaaa') > 0, password, null) FROM users", // padded auto-alias truncation rename
 ]);
 
+it('never suggests a form that it refuses as well', function () {
+    // A CTE was answered with "inline them as subqueries", and a subquery is refused too.
+    foreach (['WITH x AS (SELECT 1) SELECT * FROM x', 'SELECT id FROM (SELECT id FROM t) x'] as $sql) {
+        expect(fn () => $this->guard->guardProjection($sql))->toThrow(QueryGuardException::class, 'query one table at a time');
+    }
+
+    // The whole sentence, so that the old advice cannot come back next to the right one.
+    expect(fn () => $this->guard->guardProjection('WITH x AS (SELECT 1) SELECT * FROM x'))
+        ->toThrow(QueryGuardException::class, 'CTEs (WITH) are not allowed in read_query; query one table at a time.');
+
+    expect(fn () => $this->guard->validate('DELETE FROM t'))
+        ->toThrow(QueryGuardException::class, 'Only read queries (SELECT/SHOW/DESCRIBE/EXPLAIN) are allowed.');
+});
+
 it('guardProjection rejects JOINs and comma-joins (evade table-qualified masking)', function (string $sql) {
     expect(fn () => $this->guard->guardProjection($sql))->toThrow(QueryGuardException::class);
 })->with([
@@ -625,4 +639,340 @@ it('refuses a glued number in every reader of the scanner, not only validate()',
     expect(fn () => SqlQuoteScanner::stripComments($sql))->toThrow(QueryGuardException::class, 'A number glued');
     expect(fn () => $this->guard->assertNoSubquery($sql))->toThrow(QueryGuardException::class, 'A number glued');
     expect(fn () => $this->guard->filterRegions($sql))->toThrow(QueryGuardException::class, 'A number glued');
+});
+
+// ---- a name is never read as syntax (0.4.1) ------------------------------------------
+
+/** Every word the guard cuts a statement at. A NAME spelled like one of them is still a name. */
+const CLAUSE_WORDS = [
+    'from', 'where', 'group', 'having', 'order', 'limit', 'offset', 'union', 'for', 'into', 'window', 'lock',
+    'fetch', 'procedure', 'join', 'on', 'using', 'as', 'partition', 'use',
+];
+
+/**
+ * Everything read_query asks the guard, in its order. Returns the table the masking rules are
+ * looked up under; a refusal throws. `null` never comes back for a SELECT with a FROM.
+ */
+function readTable(QueryGuard $guard, string $sql): ?string
+{
+    $safe = $guard->sanitize($sql, 500);
+    $guard->guardProjection($safe);
+    $guard->filterRegions($safe);
+
+    if ($guard->hasPositionalSort($safe)) {
+        throw new QueryGuardException('positional sort');
+    }
+
+    return $guard->singleTableFrom($safe);
+}
+
+/** The right table, or a refusal. Anything else is a table whose rules do not apply. */
+function expectTableOrRefusal(QueryGuard $guard, string $sql, string $table): void
+{
+    try {
+        $resolved = readTable($guard, $sql);
+    } catch (QueryGuardException) {
+        $resolved = $table;
+    }
+
+    expect($resolved)->toBe($table);
+}
+
+dataset('spellings of one table', [
+    'bare' => ['order_notes'],
+    'qualified' => ['shop.order_notes'],
+    'spaces around the dot' => ['shop . order_notes'],
+    'space before the dot' => ['shop .order_notes'],
+    'space after the dot' => ['shop. order_notes'],
+    'both quoted' => ['`shop`.`order_notes`'],
+    'schema quoted' => ['`shop`.order_notes'],
+    'table quoted' => ['shop.`order_notes`'],
+    'both quoted, spaces' => ['`shop` . `order_notes`'],
+    'comment before the dot' => ['shop/**/.order_notes'],
+    'comment after the dot' => ['`shop`./* x */`order_notes`'],
+    'tab and newline' => ["shop\n.\torder_notes"],
+    'upper case' => ['SHOP.ORDER_NOTES'],
+]);
+
+it('resolves the table, never the schema, however the name is spelled', function (string $reference) {
+    foreach (['', ' n', ' AS n', ' AS `where`', ' `limit` WHERE id = 1'] as $rest) {
+        expect(readTable($this->guard, "SELECT name FROM {$reference}{$rest}"))->toBe('order_notes');
+        expect(readTable($this->guard, "EXPLAIN SELECT name FROM {$reference}{$rest}"))->toBe('order_notes');
+    }
+})->with('spellings of one table');
+
+it('resolves a table named after a keyword or starting with a digit', function (string $reference, string $table) {
+    expect(readTable($this->guard, "SELECT name FROM {$reference}"))->toBe($table);
+    expect(readTable($this->guard, "SELECT name FROM {$reference} WHERE id = 1 ORDER BY id"))->toBe($table);
+})->with([
+    ['`shop`.`order`', 'order'],
+    ['shop.`group`', 'group'],
+    ['shop.order', 'order'],
+    ['shop.where', 'where'],
+    ['`from`', 'from'],
+    ['`shop`.`from`', 'from'],
+    ['`where` `where`', 'where'],
+    ['2fa_codes', '2fa_codes'],
+    ['shop.2fa_codes', '2fa_codes'],
+    ['`shop`.`2fa_codes`', '2fa_codes'],
+    ['shop . 2fa_codes', '2fa_codes'],
+    ['pay$log', 'pay$log'],
+    ['shop.pay$log', 'pay$log'],
+    ['where$a', 'where$a'],
+    ['`pay$log` x$from', 'pay$log'],
+]);
+
+it('refuses a FROM it cannot read in full', function (string $from) {
+    expect(fn () => $this->guard->guardProjection("SELECT name FROM {$from}"))->toThrow(QueryGuardException::class);
+    expect($this->guard->singleTableFrom("SELECT name FROM {$from}"))->toBeNull();
+})->with([
+    'three parts' => ['a.b.c'],
+    'three parts, quoted' => ['`a`.`b`.`c`'],
+    'leading dot' => ['.customers'],
+    'trailing dot' => ['customers.'],
+    'keyword after a spaced dot' => ['shop . order'],
+    'parentheses' => ['(customers)'],
+    'odbc join' => ['{oj customers}'],
+    'number' => ['5'],
+    'two aliases' => ['customers a b'],
+    'AS without a name' => ['customers AS'],
+    'column list' => ['customers c (id, x)'],
+    'unknown suffix' => ['customers TABLESAMPLE SYSTEM (50)'],
+    'system versioning' => ['customers FOR SYSTEM_TIME ALL'],
+    'system versioning and a comma' => ['customers FOR SYSTEM_TIME ALL, orders'],
+    'fetch first' => ['customers FETCH FIRST 1 ROWS ONLY'],
+    'variable' => ['@customers'],
+    'nothing' => [''],
+]);
+
+it('sees a second table behind an alias spelled like a clause keyword', function (string $word) {
+    $joins = [
+        'JOIN customers', 'INNER JOIN customers', 'LEFT JOIN customers ON 1 = 1', 'RIGHT OUTER JOIN customers ON 1 = 1',
+        'CROSS JOIN customers', 'NATURAL JOIN customers', 'STRAIGHT_JOIN customers', 'JOIN `shop`.`customers`',
+        ', customers', ', LATERAL (customers)',
+    ];
+
+    foreach (["AS `{$word}`", "`{$word}`", "AS {$word}\$a", "{$word}\$a", "x\${$word}", "\${$word}"] as $alias) {
+        foreach ($joins as $join) {
+            foreach (['', ' WHERE 1 = 1', ' ORDER BY 1'] as $tail) {
+                $sql = "SELECT * FROM orders {$alias} {$join}{$tail}";
+
+                expect(fn () => $this->guard->guardProjection($sql))->toThrow(QueryGuardException::class);
+                expect($this->guard->singleTableFrom($sql))->toBeNull();
+            }
+        }
+    }
+})->with(CLAUSE_WORDS);
+
+it('sees a second table behind an index hint', function (string $hint) {
+    foreach (['JOIN customers', ', customers', 'STRAIGHT_JOIN customers', 'LEFT JOIN customers ON 1 = 1'] as $join) {
+        foreach (['', ' o', ' AS `where`'] as $alias) {
+            expect(fn () => $this->guard->guardProjection("SELECT * FROM orders{$alias} {$hint} {$join}"))
+                ->toThrow(QueryGuardException::class);
+        }
+    }
+
+    // On its own the hint is an ordinary part of a single-table FROM.
+    expect(readTable($this->guard, "SELECT * FROM orders {$hint}"))->toBe('orders');
+    expect(readTable($this->guard, "SELECT * FROM shop.orders AS o {$hint} WHERE id = 1"))->toBe('orders');
+})->with([
+    'USE INDEX (PRIMARY)',
+    'USE INDEX ()',
+    'FORCE KEY (`a`, b$c)',
+    'IGNORE INDEX(a)',
+    'USE INDEX FOR JOIN (PRIMARY)',
+    'FORCE INDEX FOR ORDER BY (PRIMARY)',
+    'IGNORE KEY FOR GROUP BY (PRIMARY)',
+    'USE INDEX (a) IGNORE INDEX FOR ORDER  BY (b)',
+]);
+
+it('still reads the ordinary suffixes of a single table', function (string $from) {
+    expect(readTable($this->guard, "SELECT id FROM {$from}"))->toBe('orders');
+    expect(readTable($this->guard, "SELECT id FROM {$from} WHERE id = 1 ORDER BY id LIMIT 5"))->toBe('orders');
+})->with([
+    'orders o', 'orders AS o', 'orders PARTITION (p0)', 'orders PARTITION (p0, `p1`) AS o USE INDEX (a)',
+    'orders offset', '`orders`o', 'orders AS`o`',
+]);
+
+it('sees a join even where the FROM clause has already ended', function (string $sql) {
+    expect($this->guard->singleTableFrom($sql))->toBeNull();
+    expect(fn () => $this->guard->guardProjection($sql))->toThrow(QueryGuardException::class);
+})->with([
+    'SELECT id FROM orders WHERE id = 1 JOIN customers',
+    'SELECT id FROM orders ORDER BY id STRAIGHT_JOIN customers',
+]);
+
+it('takes the FROM clause, not a FROM inside a function', function () {
+    expect($this->guard->singleTableFrom('SELECT EXTRACT(YEAR FROM created_at), name FROM customers'))->toBe('customers');
+    expect($this->guard->singleTableFrom('SELECT EXTRACT(YEAR FROM customers)'))->toBeNull();
+});
+
+it('does not take a column named from for the FROM clause', function (string $projection) {
+    expectTableOrRefusal($this->guard, "SELECT {$projection} FROM customers t", 'customers');
+    expectTableOrRefusal($this->guard, "EXPLAIN SELECT {$projection} FROM `shop`.`customers` t WHERE t.from = 'x'", 'customers');
+})->with([
+    't.from', 'name, t.from', 't.`from`', '`from`', 'name, `from`', '`t`.`from`', 'x$from', 'name, x$from', 'from$x',
+    't.from, name', 't . `from`', 't.x$from',
+]);
+
+it('reads the table past an ordinary column named from', function () {
+    expect(readTable($this->guard, 'SELECT name, t.from FROM customers t'))->toBe('customers');
+    expect(readTable($this->guard, 'SELECT name, `from` FROM customers'))->toBe('customers');
+    expect(readTable($this->guard, 'SELECT name, x$from FROM customers'))->toBe('customers');
+});
+
+it('sees a positional sort next to a column spelled like a clause keyword', function (string $word) {
+    $columns = ["`{$word}`", "{$word}\$a", "x\${$word}", "t.{$word}", "t.`{$word}`", "@{$word}", "@a.{$word}"];
+
+    foreach ($columns as $column) {
+        foreach (['ORDER BY', 'GROUP BY', 'ORDER  BY'] as $clause) {
+            foreach (['', ' DESC', ' LIMIT 5', ' LOCK IN SHARE MODE'] as $rest) {
+                expect($this->guard->hasPositionalSort("SELECT id, name FROM t {$clause} id, {$column}, 2{$rest}"))->toBeTrue();
+                expect($this->guard->hasPositionalSort("SELECT id, name FROM t {$clause} {$column} , 2{$rest}"))->toBeTrue();
+                expect($this->guard->hasPositionalSort("SELECT id, name FROM t {$clause} id, {$column}{$rest}"))->toBeFalse();
+            }
+        }
+    }
+})->with(CLAUSE_WORDS);
+
+it('sees a position however the number is written', function (string $terms) {
+    expect($this->guard->hasPositionalSort("SELECT id, name FROM t ORDER BY {$terms}"))->toBeTrue();
+    expect($this->guard->hasPositionalSort("SELECT id, name FROM t GROUP BY {$terms}"))->toBeTrue();
+    expect($this->guard->hasPositionalSort("SELECT id, name FROM t GROUP BY id ORDER BY {$terms} LIMIT 5"))->toBeTrue();
+})->with([
+    // Each of these sorts by the second column (TRUE by the first) on MySQL 8.4, MariaDB 10.11 or both.
+    '(2)', '((2))', '+2', '- -2', '{x 2}', 'TRUE', 'NOT FALSE', '2 WITH ROLLUP', '2 DESC WITH ROLLUP', 'ROLLUP(2)',
+    'ROLLUP(id, 2)', 'ROLLUP (2, id)', 'id, (2)', 'id,2', '2 OFFSET 0 ROWS', '(2)OFFSET 0 ROWS', 'offset, 2', 'id, offset, 2',
+    "2\tDESC", '2 ASC', '2 FETCH FIRST 5 ROWS ONLY',
+    // A clause keyword inside a function does not end the sort clause.
+    'SUBSTRING(status FROM 1 FOR 1), 2', 'GROUP_CONCAT(a ORDER BY b LIMIT 1), 2', 'GROUP_CONCAT(a ORDER BY 2)',
+    // A keyword where a term belongs: the rest is not read, so it is refused.
+    'lock, 2', 'id, for, 2',
+]);
+
+it('stays fast on a statement built to be slow', function (string $sql) {
+    $start = hrtime(true);
+
+    try {
+        readTable($this->guard, $sql);
+    } catch (QueryGuardException) {
+        // Either answer is fine here; only the time is not.
+    }
+
+    // Tens of milliseconds in practice; each of these took from two to twenty seconds at first.
+    expect((hrtime(true) - $start) / 1e9)->toBeLessThan(1.5);
+})->with([
+    'blanked comment' => fn () => 'SELECT id FROM orders /*'.str_repeat('x', 60000).'*/ JOIN c',
+    'spaces' => fn () => 'SELECT id FROM orders'.str_repeat(' ', 60000).'o x',
+    'nested rollup' => fn () => 'SELECT id FROM t GROUP BY '.str_repeat('rollup(', 7500).'2'.str_repeat(')', 7500),
+    'nested sorts' => fn () => 'SELECT id FROM t ORDER BY '.str_repeat('f(a ORDER BY ', 4500).'b',
+]);
+
+it('does not take a number inside a sort expression for a position', function (string $terms) {
+    expect($this->guard->hasPositionalSort("SELECT id FROM t ORDER BY {$terms}"))->toBeFalse();
+})->with([
+    'id', 'offset', 'id OFFSET 5 ROWS', 'FIELD(status, 2, 3)', 'id + 2', '2fa_code', 't.id DESC', "status = 'x'", 'id IS NULL, id',
+    'id LIMIT 2', '`2`',
+]);
+
+it('finds the filter clauses behind names spelled like them', function (string $word) {
+    // The masked column sits after the look-alike, so a clause cut short would lose it.
+    $regions = $this->guard->filterRegions("SELECT id FROM t WHERE t.{$word} = 1 AND `{$word}` = 2 AND {$word}\$a = 3 AND `t`.`name` = 'x'");
+
+    expect($regions['where']['masked'])->toContain('name');
+    expect($regions['sort'])->toBe('');
+
+    $regions = $this->guard->filterRegions("SELECT id FROM t ORDER BY `{$word}`, t.{$word}, {$word}\$a, `name`");
+
+    expect($regions['where'])->toBeNull();
+    expect($regions['sort'])->toContain('name');
+})->with(CLAUSE_WORDS);
+
+it('refuses a name outside ASCII, which the scans would read in pieces', function (string $sql) {
+    $refused = fn (callable $call) => expect($call)->toThrow(QueryGuardException::class, 'ASCII letters');
+
+    $refused(fn () => $this->guard->sanitize($sql, 500));
+    $refused(fn () => $this->guard->guardProjection($sql));
+    $refused(fn () => $this->guard->singleTableFrom($sql));
+    $refused(fn () => $this->guard->filterRegions($sql));
+})->with([
+    'SELECT name FROM klienciż',
+    'SELECT name FROM shop.żółw',
+    'SELECT name FROM `klienciż`',
+    "SELECT id FROM customers WHERE imię = 'x'",
+    'SELECT id FROM orders whereż JOIN customers',
+    "SELECT id\u{00A0}FROM customers",
+]);
+
+it('still accepts any character inside a literal or a comment', function () {
+    expect(readTable($this->guard, "SELECT id FROM customers WHERE city = 'Łódź' -- żółw"))->toBe('customers');
+});
+
+it('decides DISTINCT from the modifier, not from a column of that name', function () {
+    expect($this->guard->distinctProjection('SELECT DISTINCT`name` FROM t'))->toBe('name');
+    expect($this->guard->distinctProjection('SELECT DISTINCT name, t.from FROM t'))->toBe('name, t.from');
+    expect($this->guard->distinctProjection('SELECT DISTINCT name, `from`, x$from FROM t'))->toContain('x$from');
+    expect($this->guard->distinctProjection('SELECT `distinct` FROM t'))->toBeNull();
+
+    // A column called `distinct` with an alias would come back under the alias, past the masker.
+    expect(fn () => $this->guard->guardProjection('SELECT `distinct` x FROM t'))->toThrow(QueryGuardException::class);
+    expect(fn () => $this->guard->guardProjection('SELECT `all` x FROM t'))->toThrow(QueryGuardException::class);
+});
+
+it('refuses a first word that only starts like an allowed one', function (string $sql) {
+    expect(fn () => (new QueryGuard)->validate($sql))->toThrow(QueryGuardException::class, 'Only read queries');
+})->with(['EXPLAINx SELECT name FROM t', 'SELECTx', 'explain_1 SELECT 1', 'DESCRIBEx t', 'SHOW$ TABLES', 'WITHOUT x']);
+
+it('refuses a SHOW that answers with statements or values (0.4.1)', function (string $sql) {
+    expect(fn () => (new QueryGuard)->validate($sql))->toThrow(QueryGuardException::class, 'This SHOW is not allowed');
+})->with([
+    'SHOW ENGINE INNODB STATUS', 'SHOW PROCESSLIST', 'show full  processlist', 'SHOW PROFILES', 'SHOW PROFILE FOR QUERY 1',
+    'SHOW BINLOG EVENTS', 'SHOW RELAYLOG EVENTS', 'SHOW GRANTS', 'SHOW GRANTS FOR CURRENT_USER', 'SHOW REPLICA STATUS', 'SHOW SLAVE STATUS',
+    'SHOW ALL SLAVES STATUS', 'SHOW GLOBAL', 'SHOW', 'SHOW GRANTS FOR show tables', 'SHOW TABLES_x', 'SHOW `warnings`', 'SHOW EXPLAIN FOR 5', 'SHOW ANALYZE FOR 5', 'SHOW WARNINGS', "show\n warnings LIMIT 5", 'SHOW ERRORS', 'SHOW COUNT(*) WARNINGS', 'SHOW COUNT ( * )ERRORS', 'SHOW/**/WARNINGS']);
+
+it('refuses GROUPING SETS as a sort that can hold a position', function () {
+    expect((new QueryGuard)->hasPositionalSort('SELECT id FROM t GROUP BY GROUPING SETS ((id), (2))'))->toBeTrue();
+    expect((new QueryGuard)->hasPositionalSort('SELECT id FROM t GROUP BY grouping, sets'))->toBeFalse();
+});
+
+it('still allows SHOW and DESCRIBE of the schema and of a table named like the messages', function (string $sql) {
+    (new QueryGuard)->validate($sql);
+})->with(['SHOW COLUMNS FROM errors', 'SHOW FULL COLUMNS FROM t', 'SHOW ENGINES', 'SHOW INDEX FROM t', 'SHOW INDEXES FROM t', 'SHOW KEYS FROM t', 'SHOW FIELDS FROM t', 'SHOW TABLE  STATUS LIKE \'a%\'', 'SHOW FULL TABLES',
+    'SHOW OPEN TABLES', 'SHOW DATABASES', 'SHOW SCHEMAS', 'SHOW TRIGGERS', 'SHOW EVENTS', 'SHOW VARIABLES', 'show global variables', 'SHOW SESSION STATUS', 'SHOW LOCAL STATUS',
+    'SHOW STATUS', 'SHOW COLLATION', 'SHOW CHARACTER SET', 'SHOW CHARSET', 'SHOW EXTENDED FULL COLUMNS FROM t', 'SHOW TABLES', 'DESCRIBE warnings', 'desc t', "SELECT*FROM t"])->throwsNoExceptions();
+
+it('reads the whole sort clause next to an alias spelled like a keyword', function (string $word) {
+    $guard = new QueryGuard;
+
+    foreach (["status+{$word}.status, 2", "status + {$word}.status*0, 2 DESC", "status DIV {$word}.status, 2", "shop.{$word}.status, 2"] as $terms) {
+        foreach (['ORDER BY', 'GROUP BY'] as $clause) {
+            $sql = "SELECT id, name FROM customers `{$word}` {$clause} {$terms}";
+
+            expect($guard->hasPositionalSort($sql))->toBeTrue();
+            expect($guard->hasPositionalSort(str_replace(', 2', ', id', $sql)))->toBeFalse();
+        }
+    }
+
+    // The name stays visible to the scan for masked columns, in the region it belongs to.
+    $regions = $guard->filterRegions("SELECT id FROM customers `{$word}` WHERE {$word}.id = 1 AND {$word}.name = 'x' ORDER BY {$word}.id");
+    expect($regions['where']['masked'])->toContain("{$word}.name");
+    expect($regions['sort'])->toBe("order by {$word}.id");
+})->with(['from', 'where', 'group', 'having', 'order', 'limit', 'union', 'for', 'into', 'window', 'lock', 'procedure', 'fetch', 'join']);
+
+it('refuses a sort clause cut where no clause can start', function (string $terms) {
+    expect((new QueryGuard)->hasPositionalSort("SELECT id, name FROM t ORDER BY {$terms}"))->toBeTrue();
+})->with([
+    'id + limit, 2', 'id DIV limit, 2', 'id AND lock, 2', 'id, status * for, 2', 'NOT limit, 2', 'id limit .x, 2', "id limit\n.x, 2", 'id = limit 5', 'id COLLATE limit, 2',
+]);
+
+it('still ends a sort clause at a real keyword', function (string $tail) {
+    expect((new QueryGuard)->hasPositionalSort("SELECT id, name FROM t ORDER BY id{$tail}"))->toBeFalse();
+})->with([' LIMIT 5', ' DESC LIMIT 5 OFFSET 2', ' FOR UPDATE', ' LOCK IN SHARE MODE', '+1 LIMIT 5', ' IS NULL LIMIT 5']);
+
+it('ends the WHERE clause at FETCH', function () {
+    // What follows belongs to the stricter region, the way LIMIT does.
+    $regions = (new QueryGuard)->filterRegions("SELECT id FROM t WHERE status = 'x' FETCH FIRST 5 ROWS ONLY");
+
+    expect($regions['where']['masked'])->toContain('status')->not->toContain('fetch');
+    expect($regions['sort'])->toBe('fetch first 5 rows only');
 });

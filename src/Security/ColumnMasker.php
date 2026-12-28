@@ -332,9 +332,10 @@ class ColumnMasker
 
     /**
      * Every distinct identifier in the fragment that names a masked column, in the
-     * order encountered. Shared by firstMaskedIdentifier() and MaskedPredicateGuard
-     * (which needs the full set to vet each reference's shape) — same tokenizer, so
-     * the two can never disagree on what counts as a reference.
+     * order encountered: whole names first, then the pieces of names with `$`.
+     * Shared by firstMaskedIdentifier() and MaskedPredicateGuard (which needs the
+     * full set to vet each reference's shape) — same tokenizer, so the two can never
+     * disagree on what counts as a reference.
      *
      * @return list<string>
      */
@@ -348,17 +349,28 @@ class ColumnMasker
         // column may legally start with one (`` `2fa_secret` ``), and dropping the digit
         // would miss an exact-match masking pattern. Bare numbers are scanned too but
         // never match a column name, so they are harmless noise.
-        preg_match_all('/[a-z0-9_]+/i', $fragment, $identifiers);
+        //
+        // Whole names first: `$` belongs to a name, and `pay$code` read as `pay` and `code`
+        // matches no rule for `pay$code`. Then the pieces the scan has always read, so that
+        // `x$email` is still refused by a rule for `email`: this guard may take too much, not
+        // too little.
+        $identifiers = [];
 
-        // `preg_match_all` reports an engine failure as `false`, which is indistinguishable
-        // from "no identifiers" once the result array is read — and no identifiers means no
-        // masked column, i.e. the answer that lets the predicate through. This is the scan
-        // the whole masking policy rests on, so it refuses instead of guessing.
-        Pcre::assertNoError();
+        foreach (['/[a-z0-9_$]+/i', '/[a-z0-9_]+/i'] as $names) {
+            preg_match_all($names, $fragment, $matches);
+
+            // `preg_match_all` reports an engine failure as `false`, which is indistinguishable
+            // from "no identifiers" once the result array is read — and no identifiers means no
+            // masked column, i.e. the answer that lets the predicate through. This is the scan
+            // the whole masking policy rests on, so it refuses instead of guessing.
+            Pcre::assertNoError();
+
+            $identifiers = [...$identifiers, ...$matches[0]];
+        }
 
         $masked = [];
 
-        foreach (array_unique($identifiers[0]) as $identifier) {
+        foreach (array_unique($identifiers) as $identifier) {
             if ($this->shouldMask($identifier, $table)) {
                 $masked[] = $identifier;
             }

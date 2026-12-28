@@ -59,7 +59,7 @@ class ReadQueryTool extends AbstractDiagnosticTool
     {
         return [
             'sql' => $schema->string()->required()
-                ->description('A single-table read-only statement: SELECT (no aliases/functions/CTEs/UNION/JOINs/subqueries/window functions/DISTINCT *), SHOW or EXPLAIN. Use \'single quotes\' for values and back-ticks for identifiers — a double quote outside a literal is refused, as is a backslash before a quote inside one (write \'\' instead). ORDER BY / GROUP BY may not reference a masked column and must name a column (not a position). A WHERE may reference a masked column only if the project marks it filterable, and then only as `col = \'value\'`, `col IN (\'a\',\'b\')` or `col IS [NOT] NULL` — schema_describe reports which columns qualify.'),
+                ->description('A single-table read-only statement: SELECT (no aliases/functions/CTEs/UNION/JOINs/subqueries/window functions/DISTINCT *), SHOW (TABLES, COLUMNS, INDEX, VARIABLES and others that describe the schema or the server) or EXPLAIN. FROM takes one table, `[schema.]table [alias]`, optionally with PARTITION (…) or USE / FORCE / IGNORE INDEX (…). Names may contain only ASCII letters, digits, `_` and `$`; `_rowid`, the schemas mysql, performance_schema and sys, and the system tables that hold values or statements (column_statistics, column_stats, processlist, innodb_*, optimizer_trace, slave_status, query_cache_info) are refused. Use \'single quotes\' for values and back-ticks for identifiers — a double quote outside a literal is refused, as is a backslash before a quote inside one (write \'\' instead). ORDER BY / GROUP BY may not reference a masked column and must name a column (not a position, also not written as `(2)` or `+2`). A WHERE may reference a masked column only if the project marks it filterable, and then only as `col = \'value\'`, `col IN (\'a\',\'b\')` or `col IS [NOT] NULL`, with no BETWEEN anywhere in that WHERE (write >= and <=) and no EXPLAIN — schema_describe reports which columns qualify.'),
             'max_rows' => $schema->integer()
                 ->description('Optional row cap; clamped to the server maximum.'),
         ];
@@ -146,6 +146,17 @@ class ReadQueryTool extends AbstractDiagnosticTool
         // (masked) projection value — before the query reaches the database.
         $regions = $this->guard->filterRegions($safeSql);
         $maskedPredicate = $this->assertNoOracle($safeSql, $table, $regions);
+
+        // A plan estimates how many rows match, and with a histogram or a prefix index on the
+        // column the estimate follows the hidden values: `EXPLAIN … WHERE code IN ('a', 'z')` told
+        // which part of the range holds one. Only the SELECT itself may ask about such a column.
+        if ($maskedPredicate !== [] && ! str_starts_with(strtolower(ltrim($safeSql)), 'select')) {
+            throw QueryGuardException::forMaskedColumns(
+                "EXPLAIN / DESCRIBE is not allowed for a condition on the masked column [{$maskedPredicate[0]}]; run the SELECT itself.",
+                $this->predicateGuard->maskingRulesFor($maskedPredicate, $table),
+                'plan_of_predicate'
+            );
+        }
 
         $connection = (string) config('mcp.read.connection', 'mcp_ro');
         $this->prepareReadSession($connection);
